@@ -7,26 +7,36 @@ import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.time.OffsetDateTime;
-import java.time.ZoneId;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
-import org.springframework.util.StringUtils;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 @Component
 public class ApiKeyFilter extends OncePerRequestFilter {
 
-    private final byte[] expectedApiKey;
+    private static final String HEADER_NAME = "X-API-Key";
 
-    public ApiKeyFilter(@Value("${app.api-key}") String expectedApiKey) {
-        this.expectedApiKey = expectedApiKey.getBytes(StandardCharsets.UTF_8);
+    private final byte[] apiKeyBytes;
+    private final byte[] djangoApiKeyBytes;
+
+    public ApiKeyFilter(
+            @Value("${app.api-key:transport_api_key_dev_9a8f7c6e5d4b3a2f1e0d9c8b7a6f5e4d}") String apiKey,
+            @Value("${app.integraciones.django.api-key:django_api_key_dev_7b6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c}") String djangoApiKey) {
+        if (apiKey == null || apiKey.isBlank()) {
+            throw new IllegalStateException("La propiedad app.security.api-key no puede estar vacía");
+        }
+        if (djangoApiKey == null || djangoApiKey.isBlank()) {
+            throw new IllegalStateException("La propiedad app.security.django-api-key no puede estar vacía");
+        }
+        this.apiKeyBytes = apiKey.getBytes(StandardCharsets.UTF_8);
+        this.djangoApiKeyBytes = djangoApiKey.getBytes(StandardCharsets.UTF_8);
     }
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String path = request.getServletPath();
-        return !(path.startsWith("/api/v1/rutas") || path.startsWith("/api/v1/paraderos"));
+        return !esRutaConClaveAplicacion(path);
     }
 
     @Override
@@ -34,24 +44,33 @@ public class ApiKeyFilter extends OncePerRequestFilter {
             HttpServletRequest request,
             HttpServletResponse response,
             FilterChain filterChain) throws ServletException, IOException {
-        String suppliedApiKey = request.getHeader("X-API-Key");
-        if (!StringUtils.hasText(suppliedApiKey)
-                || !MessageDigest.isEqual(
-                        expectedApiKey,
-                        suppliedApiKey.getBytes(StandardCharsets.UTF_8))) {
+
+        String provided = request.getHeader(HEADER_NAME);
+        byte[] expected = esRutaDeDjango(request.getServletPath()) ? djangoApiKeyBytes : apiKeyBytes;
+
+        if (provided == null
+                || !MessageDigest.isEqual(expected, provided.getBytes(StandardCharsets.UTF_8))) {
             response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-            response.setContentType("application/json");
+            response.setContentType(MediaType.APPLICATION_JSON_VALUE);
             response.setCharacterEncoding(StandardCharsets.UTF_8.name());
-            String path = request.getRequestURI()
-                    .replace("\\", "\\\\")
-                    .replace("\"", "\\\"");
-            response.getWriter().printf(
-                    "{\"timestamp\":\"%s\",\"status\":401,\"error\":\"Unauthorized\","
-                            + "\"message\":\"Clave de aplicación ausente o inválida\",\"path\":\"%s\"}",
-                    OffsetDateTime.now(ZoneId.of("America/Lima")),
-                    path);
+            response.getWriter().write("{\"mensaje\":\"Clave de aplicación inválida o ausente\"}");
             return;
         }
+
         filterChain.doFilter(request, response);
+    }
+
+    private boolean esRutaConClaveAplicacion(String path) {
+        return path.startsWith("/api/v1/rutas")
+                || path.startsWith("/api/v1/paraderos")
+                || path.startsWith("/api/v1/alertas")
+                || path.startsWith("/api/v1/unidades")
+                || path.startsWith("/api/v1/conductor")
+                || path.startsWith("/api/v1/app")
+                || esRutaDeDjango(path);
+    }
+
+    private boolean esRutaDeDjango(String path) {
+        return path.startsWith("/api/v1/integraciones/django");
     }
 }

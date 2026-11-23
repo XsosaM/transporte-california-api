@@ -1,9 +1,14 @@
 package com.nuevocalifornia.transporte.exception;
 
 import com.nuevocalifornia.transporte.dto.ErrorResponse;
+import com.nuevocalifornia.transporte.service.AutenticacionService;
+import com.nuevocalifornia.transporte.repository.AlertaRutaRepository;
+import com.nuevocalifornia.transporte.service.PasajeroAutenticacionService;
 import com.nuevocalifornia.transporte.service.RecursoNoEncontradoException;
+import com.nuevocalifornia.transporte.service.UsuarioInactivoException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.ConstraintViolationException;
+import java.sql.SQLException;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.util.stream.Collectors;
@@ -28,6 +33,30 @@ public class ApiExceptionHandler {
     public ResponseEntity<ErrorResponse> manejarNoEncontrado(
             RecursoNoEncontradoException exception, HttpServletRequest request) {
         return respuesta(HttpStatus.NOT_FOUND, exception.getMessage(), request);
+    }
+
+    @ExceptionHandler(AlertaRutaRepository.RutaAlertaNoDisponibleException.class)
+    public ResponseEntity<ErrorResponse> manejarRutaAlertaNoDisponible(
+            AlertaRutaRepository.RutaAlertaNoDisponibleException exception,
+            HttpServletRequest request) {
+        return respuesta(HttpStatus.BAD_REQUEST, exception.getMessage(), request);
+    }
+
+    @ExceptionHandler({
+            AutenticacionService.CredencialesInvalidasException.class,
+            PasajeroAutenticacionService.CredencialesPasajeroInvalidasException.class,
+            UsuarioInactivoException.class
+    })
+    public ResponseEntity<ErrorResponse> manejarAutenticacion(
+            RuntimeException exception, HttpServletRequest request) {
+        return respuesta(HttpStatus.UNAUTHORIZED, exception.getMessage(), request);
+    }
+
+    @ExceptionHandler(PasajeroAutenticacionService.CuentaPasajeroExistenteException.class)
+    public ResponseEntity<ErrorResponse> manejarCuentaPasajeroExistente(
+            PasajeroAutenticacionService.CuentaPasajeroExistenteException exception,
+            HttpServletRequest request) {
+        return respuesta(HttpStatus.CONFLICT, exception.getMessage(), request);
     }
 
     @ExceptionHandler({
@@ -57,9 +86,15 @@ public class ApiExceptionHandler {
     public ResponseEntity<ErrorResponse> manejarConflicto(
             DataIntegrityViolationException exception, HttpServletRequest request) {
         LOGGER.warn("Conflicto de integridad al procesar {} {}", request.getMethod(), request.getRequestURI());
+        String sqlState = sqlState(exception);
+        HttpStatus status = "23503".equals(sqlState) || "23514".equals(sqlState)
+                ? HttpStatus.BAD_REQUEST
+                : HttpStatus.CONFLICT;
         return respuesta(
-                HttpStatus.CONFLICT,
-                "La operación entra en conflicto con datos existentes o con las reglas de la base de datos",
+                status,
+                status == HttpStatus.CONFLICT
+                        ? "La operación entra en conflicto con datos existentes"
+                        : "La operación no cumple una relación o restricción de la base de datos",
                 request);
     }
 
@@ -82,5 +117,16 @@ public class ApiExceptionHandler {
                 message,
                 request.getRequestURI());
         return ResponseEntity.status(status).body(body);
+    }
+
+    private String sqlState(Throwable exception) {
+        Throwable cause = exception;
+        while (cause != null) {
+            if (cause instanceof SQLException sqlException && sqlException.getSQLState() != null) {
+                return sqlException.getSQLState();
+            }
+            cause = cause.getCause();
+        }
+        return null;
     }
 }

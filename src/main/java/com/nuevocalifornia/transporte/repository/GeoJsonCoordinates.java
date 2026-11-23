@@ -7,12 +7,12 @@ import org.locationtech.jts.geom.LineString;
 import org.locationtech.jts.io.ParseException;
 import org.locationtech.jts.io.WKTReader;
 
-final class GeoJsonCoordinates {
+public final class GeoJsonCoordinates {
 
     private GeoJsonCoordinates() {
     }
 
-    static List<List<Double>> parseLineStringWkt(String wkt) {
+    public static List<List<Double>> parseLineStringWkt(String wkt) {
         try {
             if (!(new WKTReader().read(wkt) instanceof LineString lineString)) {
                 throw new IllegalStateException("El trazado de la ruta no es un LineString");

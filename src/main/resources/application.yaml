@@ -1,0 +1,46 @@
+spring:
+  application:
+    name: transporte-api
+  profiles:
+    active: ${SPRING_PROFILES_ACTIVE:dev}
+  datasource:
+    url: jdbc:postgresql://ep-tiny-recipe-b66ce7vq.c-2.sa-east-1.aws.neon.tech:5432/transporte_db?sslmode=require
+    username: ${DB_USER:app_transporte}
+    password: ${DB_PASSWORD:q72j39Q2uehf!}
+    hikari:
+      maximum-pool-size: 5
+      minimum-idle: 1
+      connection-timeout: 30000
+      idle-timeout: 120000
+      max-lifetime: 300000
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: America/Lima
+  jackson:
+    time-zone: America/Lima
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+
+app:
+  api-key: ${APP_API_KEY:transport_api_key_dev_9a8f7c6e5d4b3a2f1e0d9c8b7a6f5e4d}
+  integraciones:
+    django:
+      api-key: ${DJANGO_API_KEY:django_api_key_dev_7b6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c}
+  jwt:
+    secret: ${JWT_SECRET:c3VwZXJfc2VjcmV0X2p3dF9rZXlfZm9yX3RyYW5zcG9ydGVfYXBpXzIwMjRfc2VjdXJl}
+    expiracion-minutos: 480
+  alertas:
+    dias-anticipacion: 15
+  posicion:
+    segundos-en-vivo: 60
+  busqueda:
+    radio-maximo-m: 800
+    velocidad-a-pie-m-por-min: 80
+    velocidad-bus-km-h: 18

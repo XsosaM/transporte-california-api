@@ -27,4 +27,8 @@ public class Linea {
 
     @Column(name = "color_ruta")
     private String colorRuta;
+
+    public Integer getId() {
+        return id;
+    }
 }

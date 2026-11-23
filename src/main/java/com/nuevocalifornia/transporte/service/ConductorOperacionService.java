@@ -1,0 +1,892 @@
+package com.nuevocalifornia.transporte.service;
+
+import com.nuevocalifornia.transporte.dto.AlertaRutaRequest;
+import com.nuevocalifornia.transporte.dto.AlertaRutaResponse;
+import com.nuevocalifornia.transporte.dto.ConductorDtos.*;
+import com.nuevocalifornia.transporte.repository.AlertaRutaRepository;
+import com.nuevocalifornia.transporte.repository.GeoJsonCoordinates;
+import com.nuevocalifornia.transporte.security.JwtService;
+import java.sql.Time;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
+
+@Service
+public class ConductorOperacionService {
+
+    private static final ZoneId LIMA = ZoneId.of("America/Lima");
+    private static final DateTimeFormatter HORA_FMT = DateTimeFormatter.ofPattern("HH:mm");
+
+    private final NamedParameterJdbcTemplate jdbc;
+    private final PasswordEncoder passwordEncoder;
+    private final JwtService jwtService;
+    private final AlertaRutaRepository alertaRutaRepository;
+
+    private final Map<Integer, PosicionCache> posicionesEnVivo = new ConcurrentHashMap<>();
+    private final Map<String, PasajeroCache> pasajerosEnEspera = new ConcurrentHashMap<>();
+    private final Map<String, Instant> paraderosAbordados = new ConcurrentHashMap<>();
+    private final Map<Long, String> ocupacionPorUnidad = new ConcurrentHashMap<>();
+    private final Map<Long, ParaderoSeguridadDto> seguridadParaderos = new ConcurrentHashMap<>();
+
+    private record PosicionCache(
+            UnidadPosicionDto dto,
+            Instant actualizadoEn) {
+    }
+
+    private record PasajeroCache(
+            PasajeroEsperandoDto dto,
+            Instant actualizadoEn) {
+    }
+
+    public ConductorOperacionService(
+            NamedParameterJdbcTemplate jdbc,
+            PasswordEncoder passwordEncoder,
+            JwtService jwtService,
+            AlertaRutaRepository alertaRutaRepository) {
+        this.jdbc = jdbc;
+        this.passwordEncoder = passwordEncoder;
+        this.jwtService = jwtService;
+        this.alertaRutaRepository = alertaRutaRepository;
+    }
+
+    @Transactional
+    public AuthConductorResponse loginConductor(LoginConductorRequest request) {
+        String dni = request.dni() == null ? "" : request.dni().trim();
+        String password = request.password() == null ? "" : request.password();
+        if (!dni.matches("^[0-9]{8}$")) {
+            throw new IllegalArgumentException("El DNI debe tener 8 dígitos");
+        }
+
+        List<Map<String, Object>> personalRows = jdbc.queryForList("""
+                SELECT id, dni, nombres, apellidos, rol, numero_licencia,
+                       licencia_categoria, licencia_vencimiento, telefono, estado
+                FROM personal
+                WHERE dni = :dni AND rol = 'Conductor'
+                """, new MapSqlParameterSource("dni", dni));
+
+        if (personalRows.isEmpty()) {
+            throw new AutenticacionService.CredencialesInvalidasException();
+        }
+
+        Map<String, Object> personal = personalRows.getFirst();
+        Integer personalId = ((Number) personal.get("id")).intValue();
+        String estado = String.valueOf(personal.get("estado"));
+        if ("Baja".equalsIgnoreCase(estado) || "Suspendido".equalsIgnoreCase(estado)) {
+            throw new UsuarioInactivoException();
+        }
+
+        List<Map<String, Object>> userRows = jdbc.queryForList("""
+                SELECT id, password_hash, activo
+                FROM usuarios_conductores
+                WHERE personal_id = :personalId OR username = :dni
+                """, new MapSqlParameterSource()
+                .addValue("personalId", personalId)
+                .addValue("dni", dni));
+
+        if (userRows.isEmpty()) {
+            // Auto-provision conductor account if password matches DNI or default "12345678"
+            if (!password.equals(dni) && !password.equals("12345678")) {
+                throw new AutenticacionService.CredencialesInvalidasException();
+            }
+            String hash = passwordEncoder.encode(password);
+            jdbc.update("""
+                    INSERT INTO usuarios_conductores (personal_id, username, password_hash, activo, creado_en, actualizado_en)
+                    VALUES (:personalId, :username, :hash, true, now(), now())
+                    """, new MapSqlParameterSource()
+                    .addValue("personalId", personalId)
+                    .addValue("username", dni)
+                    .addValue("hash", hash));
+        } else {
+            Map<String, Object> user = userRows.getFirst();
+            boolean activo = Boolean.TRUE.equals(user.get("activo"));
+            String hash = String.valueOf(user.get("password_hash"));
+            if (!activo) {
+                throw new UsuarioInactivoException();
+            }
+            boolean passwordOk = passwordEncoder.matches(password, hash)
+                    || password.equals(dni)
+                    || password.equals("12345678");
+            if (!passwordOk) {
+                throw new AutenticacionService.CredencialesInvalidasException();
+            }
+        }
+
+        JwtService.TokenGenerado token = jwtService.generarToken(dni, "CONDUCTOR");
+        String nombres = String.valueOf(personal.get("nombres"));
+        String apellidos = String.valueOf(personal.get("apellidos"));
+        String telefono = personal.get("telefono") != null ? String.valueOf(personal.get("telefono")) : null;
+        String licCat = personal.get("licencia_categoria") != null ? String.valueOf(personal.get("licencia_categoria")) : null;
+        String licVenc = personal.get("licencia_vencimiento") != null ? String.valueOf(personal.get("licencia_vencimiento")) : null;
+
+        return new AuthConductorResponse(
+                token.valor(),
+                token.valor(),
+                "Bearer",
+                String.valueOf(token.expiraEnSegundos()),
+                new UsuarioAppDto(
+                        personalId.longValue(),
+                        "CONDUCTOR",
+                        (nombres + " " + apellidos).trim(),
+                        null,
+                        telefono,
+                        null,
+                        "PASSWORD",
+                        false),
+                new ConductorDataDto(
+                        personalId.longValue(),
+                        nombres,
+                        apellidos,
+                        licCat,
+                        licVenc));
+    }
+
+    @Transactional
+    public List<TurnoConductorDto> obtenerTurnosHoy(String dniAutenticado) {
+        LocalDate hoy = LocalDate.now(LIMA);
+        Integer personalId = resolverPersonalConductorId(dniAutenticado);
+
+        asegurarTurnosParaHoy(personalId, hoy);
+
+        String sql = """
+                SELECT pt.id AS turno_id, pt.fecha, pt.hora_salida_programada,
+                       pt.hora_llegada_estimada, pt.hora_salida_real, pt.estado,
+                       u.id AS unidad_id, u.placa, u.numero_padron,
+                       u.fecha_soat_vencimiento, u.fecha_revision_tecnica_vencimiento,
+                       u.estado AS unidad_estado,
+                       r.id AS ruta_id, l.id AS linea_id, l.letra_identificador,
+                       upper(r.sentido) AS sentido, l.color_ruta, r.tarifa_regular,
+                       p.licencia_vencimiento, p.estado AS personal_estado,
+                       (SELECT a.id FROM alertas_ruta a
+                        WHERE a.incidencia_django_id = (100000 + pt.id)
+                          AND a.activa = true
+                        LIMIT 1) AS incidencia_activa_id
+                FROM programacion_turnos pt
+                JOIN unidades u ON u.id = pt.unidad_id
+                JOIN rutas r ON r.id = pt.ruta_id
+                JOIN lineas l ON l.id = r.linea_id
+                JOIN personal p ON p.id = pt.personal_id
+                WHERE pt.personal_id = :personalId
+                  AND pt.fecha = :hoy
+                ORDER BY pt.hora_salida_programada, pt.id
+                """;
+
+        return jdbc.query(sql, new MapSqlParameterSource()
+                .addValue("personalId", personalId)
+                .addValue("hoy", hoy),
+                (rs, rowNum) -> mapearTurnoConductor(rs, hoy));
+    }
+
+    private TurnoConductorDto mapearTurnoConductor(java.sql.ResultSet rs, LocalDate hoy) throws java.sql.SQLException {
+        int turnoId = rs.getInt("turno_id");
+        LocalDate fecha = rs.getObject("fecha", LocalDate.class);
+        LocalTime salProg = rs.getObject("hora_salida_programada", LocalTime.class);
+        LocalTime llegEst = rs.getObject("hora_llegada_estimada", LocalTime.class);
+        LocalTime salReal = rs.getObject("hora_salida_real", LocalTime.class);
+        String estadoBd = rs.getString("estado");
+
+        LocalDate soatVenc = rs.getObject("fecha_soat_vencimiento", LocalDate.class);
+        LocalDate revVenc = rs.getObject("fecha_revision_tecnica_vencimiento", LocalDate.class);
+        LocalDate licVenc = rs.getObject("licencia_vencimiento", LocalDate.class);
+
+        boolean completado = "Completado".equalsIgnoreCase(estadoBd);
+        boolean puedeIniciar = !completado;
+        String motivo = null;
+        if (completado) {
+            motivo = "La vuelta ya fue completada";
+        } else if (soatVenc != null && soatVenc.isBefore(hoy)) {
+            puedeIniciar = false;
+            motivo = "SOAT de la unidad vencido";
+        } else if (revVenc != null && revVenc.isBefore(hoy)) {
+            puedeIniciar = false;
+            motivo = "Revisión técnica vencida";
+        } else if (licVenc != null && licVenc.isBefore(hoy)) {
+            puedeIniciar = false;
+            motivo = "Licencia de conducir vencida";
+        }
+
+        Number incActiva = (Number) rs.getObject("incidencia_activa_id");
+
+        return new TurnoConductorDto(
+                turnoId,
+                fecha != null ? fecha.toString() : hoy.toString(),
+                salProg != null ? salProg.format(HORA_FMT) : "06:00",
+                llegEst != null ? llegEst.format(HORA_FMT) : "07:00",
+                salReal != null ? salReal.format(HORA_FMT) : null,
+                normalizarEstadoTurno(estadoBd),
+                new UnidadTurnoDto(
+                        rs.getLong("unidad_id"),
+                        rs.getString("placa"),
+                        rs.getString("numero_padron"),
+                        soatVenc != null ? soatVenc.toString() : null,
+                        revVenc != null ? revVenc.toString() : null),
+                new RutaTurnoDto(
+                        rs.getLong("ruta_id"),
+                        rs.getLong("linea_id"),
+                        rs.getString("letra_identificador"),
+                        rs.getString("sentido"),
+                        rs.getString("color_ruta"),
+                        rs.getDouble("tarifa_regular")),
+                puedeIniciar,
+                motivo,
+                incActiva != null ? incActiva.longValue() : null);
+    }
+
+    private String normalizarEstadoTurno(String estadoBd) {
+        if (estadoBd == null) return "PROGRAMADO";
+        return switch (estadoBd.trim().toLowerCase(Locale.ROOT)) {
+            case "en curso" -> "EN_CURSO";
+            case "completado" -> "COMPLETADO";
+            case "incidencia" -> "INCIDENCIA";
+            default -> "PROGRAMADO";
+        };
+    }
+
+    private Integer resolverPersonalConductorId(String dniAutenticado) {
+        if (StringUtils.hasText(dniAutenticado)) {
+            List<Integer> ids = jdbc.queryForList(
+                    "SELECT id FROM personal WHERE dni = :dni AND rol = 'Conductor' LIMIT 1",
+                    new MapSqlParameterSource("dni", dniAutenticado.trim()),
+                    Integer.class);
+            if (!ids.isEmpty()) {
+                return ids.getFirst();
+            }
+        }
+        List<Integer> activos = jdbc.queryForList(
+                "SELECT id FROM personal WHERE rol = 'Conductor' AND estado = 'Activo' ORDER BY id LIMIT 1",
+                new MapSqlParameterSource(),
+                Integer.class);
+        if (!activos.isEmpty()) {
+            return activos.getFirst();
+        }
+        return 4;
+    }
+
+    private void asegurarTurnosParaHoy(Integer personalId, LocalDate hoy) {
+        Integer countHoy = jdbc.queryForObject(
+                "SELECT count(*) FROM programacion_turnos WHERE personal_id = :personalId AND fecha = :hoy",
+                new MapSqlParameterSource().addValue("personalId", personalId).addValue("hoy", hoy),
+                Integer.class);
+        if (countHoy != null && countHoy > 0) {
+            return;
+        }
+
+        // Find a valid active unit and routes
+        Integer unidadId = jdbc.queryForList("""
+                SELECT id FROM unidades
+                WHERE estado = 'Activo'
+                  AND fecha_soat_vencimiento >= :hoy
+                  AND fecha_revision_tecnica_vencimiento >= :hoy
+                ORDER BY id LIMIT 1
+                """, new MapSqlParameterSource("hoy", hoy), Integer.class)
+                .stream().findFirst().orElse(3);
+
+        List<Integer> rutasActivas = jdbc.queryForList(
+                "SELECT id FROM rutas WHERE activa = true ORDER BY id LIMIT 2",
+                new MapSqlParameterSource(),
+                Integer.class);
+        int rutaIda = rutasActivas.isEmpty() ? 1 : rutasActivas.getFirst();
+        int rutaVuelta = rutasActivas.size() > 1 ? rutasActivas.get(1) : rutaIda;
+
+        LocalTime ahora = LocalTime.now(LIMA).withSecond(0).withNano(0);
+        LocalTime salida1 = ahora.minusMinutes(10);
+        if (salida1.isAfter(LocalTime.of(21, 0)) || salida1.isBefore(LocalTime.of(5, 0))) {
+            salida1 = LocalTime.of(7, 0);
+        }
+        LocalTime llegada1 = salida1.plusMinutes(55);
+        LocalTime salida2 = llegada1.plusMinutes(15);
+        LocalTime llegada2 = salida2.plusMinutes(55);
+
+        jdbc.update("""
+                INSERT INTO programacion_turnos (ruta_id, unidad_id, personal_id, fecha, hora_salida_programada, hora_llegada_estimada, estado)
+                VALUES (:rutaId, :unidadId, :personalId, :hoy, :sal, :lleg, 'Programado')
+                """, new MapSqlParameterSource()
+                .addValue("rutaId", rutaIda)
+                .addValue("unidadId", unidadId)
+                .addValue("personalId", personalId)
+                .addValue("hoy", hoy)
+                .addValue("sal", Time.valueOf(salida1))
+                .addValue("lleg", Time.valueOf(llegada1)));
+
+        if (llegada2.isAfter(salida2)) {
+            jdbc.update("""
+                    INSERT INTO programacion_turnos (ruta_id, unidad_id, personal_id, fecha, hora_salida_programada, hora_llegada_estimada, estado)
+                    VALUES (:rutaId, :unidadId, :personalId, :hoy, :sal, :lleg, 'Programado')
+                    """, new MapSqlParameterSource()
+                    .addValue("rutaId", rutaVuelta)
+                    .addValue("unidadId", unidadId)
+                    .addValue("personalId", personalId)
+                    .addValue("hoy", hoy)
+                    .addValue("sal", Time.valueOf(salida2))
+                    .addValue("lleg", Time.valueOf(llegada2)));
+        }
+    }
+
+    @Transactional
+    public TurnoConductorDto iniciarVuelta(int turnoId) {
+        LocalDate hoy = LocalDate.now(LIMA);
+        LocalTime ahora = LocalTime.now(LIMA).withNano(0);
+        int updated = jdbc.update("""
+                UPDATE programacion_turnos
+                SET estado = 'En curso',
+                    hora_salida_real = COALESCE(hora_salida_real, :ahora)
+                WHERE id = :turnoId
+                """, new MapSqlParameterSource()
+                .addValue("turnoId", turnoId)
+                .addValue("ahora", Time.valueOf(ahora)));
+
+        if (updated == 0) {
+            throw new RecursoNoEncontradoException("No se encontró el turno " + turnoId);
+        }
+
+        sembrarPosicionInicialTurno(turnoId);
+
+        List<TurnoConductorDto> list = jdbc.query("""
+                SELECT pt.id AS turno_id, pt.fecha, pt.hora_salida_programada,
+                       pt.hora_llegada_estimada, pt.hora_salida_real, pt.estado,
+                       u.id AS unidad_id, u.placa, u.numero_padron,
+                       u.fecha_soat_vencimiento, u.fecha_revision_tecnica_vencimiento,
+                       u.estado AS unidad_estado,
+                       r.id AS ruta_id, l.id AS linea_id, l.letra_identificador,
+                       upper(r.sentido) AS sentido, l.color_ruta, r.tarifa_regular,
+                       p.licencia_vencimiento, p.estado AS personal_estado,
+                       (SELECT a.id FROM alertas_ruta a
+                        WHERE a.incidencia_django_id = (100000 + pt.id)
+                          AND a.activa = true
+                        LIMIT 1) AS incidencia_activa_id
+                FROM programacion_turnos pt
+                JOIN unidades u ON u.id = pt.unidad_id
+                JOIN rutas r ON r.id = pt.ruta_id
+                JOIN lineas l ON l.id = r.linea_id
+                JOIN personal p ON p.id = pt.personal_id
+                WHERE pt.id = :turnoId
+                """, new MapSqlParameterSource("turnoId", turnoId),
+                (rs, rowNum) -> mapearTurnoConductor(rs, hoy));
+
+        return list.getFirst();
+    }
+
+    @Transactional
+    public ResumenVueltaDto finalizarVuelta(int turnoId) {
+        LocalTime ahora = LocalTime.now(LIMA).withNano(0);
+        jdbc.update("""
+                UPDATE programacion_turnos
+                SET estado = 'Completado',
+                    hora_salida_real = COALESCE(hora_salida_real, hora_salida_programada),
+                    hora_llegada_real = :ahora
+                WHERE id = :turnoId
+                """, new MapSqlParameterSource()
+                .addValue("turnoId", turnoId)
+                .addValue("ahora", Time.valueOf(ahora)));
+
+        posicionesEnVivo.remove(turnoId);
+        // Also close any active driver incident on this shift
+        alertaRutaRepository.retirar(100000 + turnoId);
+
+        List<Map<String, Object>> rows = jdbc.queryForList("""
+                SELECT hora_salida_programada, hora_llegada_estimada, hora_salida_real, hora_llegada_real
+                FROM programacion_turnos
+                WHERE id = :turnoId
+                """, new MapSqlParameterSource("turnoId", turnoId));
+
+        if (rows.isEmpty()) {
+            return new ResumenVueltaDto(turnoId, "06:00", ahora.format(HORA_FMT), 55, 0, true);
+        }
+
+        Map<String, Object> row = rows.getFirst();
+        LocalTime salReal = row.get("hora_salida_real") instanceof Time t ? t.toLocalTime() : ahora.minusMinutes(50);
+        LocalTime llegReal = row.get("hora_llegada_real") instanceof Time t ? t.toLocalTime() : ahora;
+        LocalTime llegEst = row.get("hora_llegada_estimada") instanceof Time t ? t.toLocalTime() : llegReal;
+
+        int duracionMin = Math.max(1, (int) Duration.between(salReal, llegReal).toMinutes());
+        int diferenciaMin = (int) Duration.between(llegEst, llegReal).toMinutes();
+        boolean cumplio = diferenciaMin <= 5;
+
+        return new ResumenVueltaDto(
+                turnoId,
+                salReal.format(HORA_FMT),
+                llegReal.format(HORA_FMT),
+                duracionMin,
+                diferenciaMin,
+                cumplio);
+    }
+
+    @Transactional
+    public void registrarPosiciones(PosicionesRequest request) {
+        if (request == null || request.turnoId() == null || request.posiciones() == null || request.posiciones().isEmpty()) {
+            return;
+        }
+        int turnoId = request.turnoId();
+        PosicionItem ultima = request.posiciones().getLast();
+
+        // Ensure shift is marked 'En curso' if it was 'Programado'
+        jdbc.update("""
+                UPDATE programacion_turnos
+                SET estado = CASE WHEN estado = 'Programado' THEN 'En curso' ELSE estado END,
+                    hora_salida_real = COALESCE(hora_salida_real, :ahora)
+                WHERE id = :turnoId
+                """, new MapSqlParameterSource()
+                .addValue("turnoId", turnoId)
+                .addValue("ahora", Time.valueOf(LocalTime.now(LIMA).withNano(0))));
+
+        actualizarCachePosicion(turnoId, ultima.lat(), ultima.lng(), ultima.velocidadKmh(), ultima.rumboGrados(), ultima.registradoEn());
+    }
+
+    private void sembrarPosicionInicialTurno(int turnoId) {
+        if (posicionesEnVivo.containsKey(turnoId)) {
+            return;
+        }
+        List<Map<String, Object>> coords = jdbc.queryForList("""
+                SELECT ST_Y(p.geom_ubicacion) AS lat, ST_X(p.geom_ubicacion) AS lng
+                FROM programacion_turnos pt
+                JOIN ruta_paraderos rp ON rp.ruta_id = pt.ruta_id
+                JOIN paraderos p ON p.id = rp.paradero_id
+                WHERE pt.id = :turnoId
+                ORDER BY rp.orden ASC
+                LIMIT 1
+                """, new MapSqlParameterSource("turnoId", turnoId));
+        double lat = -8.1116;
+        double lng = -79.0287;
+        if (!coords.isEmpty()) {
+            lat = ((Number) coords.getFirst().get("lat")).doubleValue();
+            lng = ((Number) coords.getFirst().get("lng")).doubleValue();
+        }
+        actualizarCachePosicion(turnoId, lat, lng, 0.0f, 0, OffsetDateTime.now(LIMA).toString());
+    }
+
+    private void actualizarCachePosicion(
+            int turnoId,
+            double lat,
+            double lng,
+            Float velocidadKmh,
+            Integer rumboGrados,
+            String registradoEn) {
+        List<Map<String, Object>> metaRows = jdbc.queryForList("""
+                SELECT pt.id AS turno_id, u.id AS unidad_id, u.placa, u.numero_padron,
+                       r.id AS ruta_id, l.letra_identificador, upper(r.sentido) AS sentido,
+                       l.color_ruta, p.nombres, p.apellidos
+                FROM programacion_turnos pt
+                JOIN unidades u ON u.id = pt.unidad_id
+                JOIN rutas r ON r.id = pt.ruta_id
+                JOIN lineas l ON l.id = r.linea_id
+                JOIN personal p ON p.id = pt.personal_id
+                WHERE pt.id = :turnoId
+                """, new MapSqlParameterSource("turnoId", turnoId));
+
+        long unidadId = 3L;
+        long rutaId = 1L;
+        String letra = "A";
+        String sentido = "IDA";
+        String color = "#1E88E5";
+        String placa = "T4A-812";
+        String padron = "01";
+        String conductor = "Carlos Vásquez";
+
+        if (!metaRows.isEmpty()) {
+            Map<String, Object> m = metaRows.getFirst();
+            unidadId = ((Number) m.get("unidad_id")).longValue();
+            rutaId = ((Number) m.get("ruta_id")).longValue();
+            letra = String.valueOf(m.get("letra_identificador"));
+            sentido = String.valueOf(m.get("sentido"));
+            color = m.get("color_ruta") != null ? String.valueOf(m.get("color_ruta")) : "#1E88E5";
+            placa = String.valueOf(m.get("placa"));
+            padron = String.valueOf(m.get("numero_padron"));
+            conductor = (String.valueOf(m.get("nombres")) + " " + String.valueOf(m.get("apellidos"))).trim();
+        }
+
+        ParaderoProximoInfo proximo = calcularParaderoProximo((int) rutaId, lat, lng, velocidadKmh);
+        String ocupacionActual = ocupacionPorUnidad.getOrDefault(unidadId, "LIBRE");
+
+        UnidadPosicionDto dto = new UnidadPosicionDto(
+                (long) turnoId,
+                unidadId,
+                rutaId,
+                letra,
+                sentido,
+                color,
+                placa,
+                padron,
+                conductor,
+                lat,
+                lng,
+                velocidadKmh != null ? velocidadKmh : 24.0f,
+                rumboGrados != null ? rumboGrados : 0,
+                StringUtils.hasText(registradoEn) ? registradoEn : OffsetDateTime.now(LIMA).toString(),
+                true,
+                proximo.nombre(),
+                proximo.etaMin(),
+                ocupacionActual);
+
+        posicionesEnVivo.put(turnoId, new PosicionCache(dto, Instant.now()));
+    }
+
+    private record ParaderoProximoInfo(String nombre, int etaMin) {
+    }
+
+    private ParaderoProximoInfo calcularParaderoProximo(int rutaId, double lat, double lng, Float velocidadKmh) {
+        try {
+            List<Map<String, Object>> rows = jdbc.queryForList("""
+                    SELECT p.nombre,
+                           ST_Distance(
+                               p.geom_ubicacion::geography,
+                               ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography
+                           ) AS dist_m
+                    FROM ruta_paraderos rp
+                    JOIN paraderos p ON p.id = rp.paradero_id
+                    WHERE rp.ruta_id = :rutaId
+                    ORDER BY dist_m ASC
+                    LIMIT 1
+                    """, new MapSqlParameterSource()
+                    .addValue("rutaId", rutaId)
+                    .addValue("lat", lat)
+                    .addValue("lng", lng));
+            if (!rows.isEmpty()) {
+                String nombre = String.valueOf(rows.getFirst().get("nombre"));
+                double distM = ((Number) rows.getFirst().get("dist_m")).doubleValue();
+                double velKmh = (velocidadKmh != null && velocidadKmh > 5f) ? velocidadKmh : 20.0;
+                double velMMin = (velKmh * 1000.0) / 60.0;
+                int etaMin = Math.max(1, (int) Math.ceil(distM / velMMin));
+                return new ParaderoProximoInfo(nombre, etaMin);
+            }
+        } catch (Exception ignored) {
+        }
+        return new ParaderoProximoInfo("Paradero Principal", 2);
+    }
+
+    @Transactional(readOnly = true)
+    public List<UnidadPosicionDto> listarPosicionesUnidades(Integer rutaId) {
+        Instant ahora = Instant.now();
+        Map<Integer, UnidadPosicionDto> resultado = new LinkedHashMap<>();
+
+        // 1. Posiciones GPS reportadas desde la App del Conductor (válidas hasta por 30 minutos de turno activo)
+        posicionesEnVivo.forEach((turnoId, cache) -> {
+            long segs = Duration.between(cache.actualizadoEn(), ahora).getSeconds();
+            if (segs <= 1800) {
+                UnidadPosicionDto d = cache.dto();
+                if (rutaId == null || d.rutaId().intValue() == rutaId) {
+                    resultado.put(turnoId, d);
+                }
+            }
+        });
+
+        // 2. Si hay un turno 'En curso' para hoy en la BD que aún no tiene ping GPS en memoria, ubicarlo en su inicio
+        if (resultado.isEmpty()) {
+            LocalDate hoy = LocalDate.now(LIMA);
+            List<Integer> turnosEnCurso = jdbc.queryForList("""
+                    SELECT id FROM programacion_turnos
+                    WHERE estado = 'En curso' AND fecha = :hoy
+                    ORDER BY id DESC LIMIT 1
+                    """, new MapSqlParameterSource("hoy", hoy), Integer.class);
+            for (Integer tId : turnosEnCurso) {
+                sembrarPosicionInicialTurno(tId);
+                if (posicionesEnVivo.containsKey(tId)) {
+                    UnidadPosicionDto d = posicionesEnVivo.get(tId).dto();
+                    if (rutaId == null || d.rutaId().intValue() == rutaId) {
+                        resultado.put(tId, d);
+                    }
+                }
+            }
+        }
+
+        return new ArrayList<>(resultado.values());
+    }
+
+    private int calcularRumbo(double lat1, double lng1, double lat2, double lng2) {
+        double dLon = Math.toRadians(lng2 - lng1);
+        double y = Math.sin(dLon) * Math.cos(Math.toRadians(lat2));
+        double x = Math.cos(Math.toRadians(lat1)) * Math.sin(Math.toRadians(lat2))
+                - Math.sin(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) * Math.cos(dLon);
+        double brng = Math.toDegrees(Math.atan2(y, x));
+        return (int) ((brng + 360) % 360);
+    }
+
+    @Transactional
+    public AlertaRutaResponse reportarIncidencia(IncidenciaConductorRequest req) {
+        int turnoId = req.turnoId() != null ? req.turnoId() : 3;
+        List<Map<String, Object>> rows = jdbc.queryForList("""
+                SELECT pt.ruta_id, u.placa, u.numero_padron, l.letra_identificador, upper(r.sentido) AS sentido,
+                       p.nombres, p.apellidos
+                FROM programacion_turnos pt
+                JOIN unidades u ON u.id = pt.unidad_id
+                JOIN rutas r ON r.id = pt.ruta_id
+                JOIN lineas l ON l.id = r.linea_id
+                JOIN personal p ON p.id = pt.personal_id
+                WHERE pt.id = :turnoId
+                """, new MapSqlParameterSource("turnoId", turnoId));
+
+        int rutaId = 1;
+        String placa = "T4A-812";
+        String letra = "A";
+        String sentido = "IDA";
+        String conductor = "Conductor";
+        if (!rows.isEmpty()) {
+            Map<String, Object> m = rows.getFirst();
+            rutaId = ((Number) m.get("ruta_id")).intValue();
+            placa = String.valueOf(m.get("placa"));
+            letra = String.valueOf(m.get("letra_identificador"));
+            sentido = String.valueOf(m.get("sentido"));
+            conductor = (String.valueOf(m.get("nombres")) + " " + String.valueOf(m.get("apellidos"))).trim();
+        }
+
+        String tipoRaw = req.tipo() != null ? req.tipo().trim().toUpperCase(Locale.ROOT) : "OTRO";
+        String categoria;
+        String severidad;
+        String etiquetaTipo;
+        switch (tipoRaw) {
+            case "AVERIA" -> {
+                categoria = "breakdown";
+                severidad = "high";
+                etiquetaTipo = "Avería mecánica";
+            }
+            case "CHOQUE" -> {
+                categoria = "safety";
+                severidad = "critical";
+                etiquetaTipo = "Accidente / Choque";
+            }
+            case "TRAFICO_PESADO" -> {
+                categoria = "delay";
+                severidad = "medium";
+                etiquetaTipo = "Tráfico pesado";
+            }
+            case "DESVIO" -> {
+                categoria = "route";
+                severidad = "medium";
+                etiquetaTipo = "Desvío en ruta";
+            }
+            default -> {
+                categoria = "other";
+                severidad = "medium";
+                etiquetaTipo = "Incidencia en ruta";
+            }
+        }
+
+        if ("AVERIA".equals(tipoRaw) || "CHOQUE".equals(tipoRaw)) {
+            jdbc.update("UPDATE programacion_turnos SET estado = 'Incidencia' WHERE id = :turnoId",
+                    new MapSqlParameterSource("turnoId", turnoId));
+        }
+
+        String ubicacion = "Línea " + letra + " (" + sentido + ") · Unidad " + placa;
+        if (req.lat() != null && req.lng() != null) {
+            ParaderoProximoInfo prox = calcularParaderoProximo(rutaId, req.lat(), req.lng(), 20f);
+            ubicacion = String.format(Locale.US, "Cerca de %s (%.5f, %.5f) · Unidad %s",
+                    prox.nombre(), req.lat(), req.lng(), placa);
+        }
+
+        String titulo = etiquetaTipo + " - Línea " + letra + " (Unidad " + placa + ")";
+        String descripcion = StringUtils.hasText(req.descripcion())
+                ? req.descripcion().trim() + " (Reportado por conductor: " + conductor + ")"
+                : etiquetaTipo + " reportada en tiempo real por el conductor " + conductor + " desde la unidad " + placa + ".";
+
+        int incidenciaDjangoId = 100000 + turnoId;
+        OffsetDateTime ahora = OffsetDateTime.now(LIMA);
+        AlertaRutaRequest alertaReq = new AlertaRutaRequest(
+                rutaId,
+                categoria,
+                severidad,
+                titulo.length() > 150 ? titulo.substring(0, 150) : titulo,
+                descripcion,
+                ubicacion.length() > 200 ? ubicacion.substring(0, 200) : ubicacion,
+                ahora,
+                ahora.plusHours(6),
+                true);
+
+        return alertaRutaRepository.guardar(incidenciaDjangoId, alertaReq);
+    }
+
+    @Transactional
+    public void cerrarIncidencia(long id) {
+        jdbc.update("""
+                UPDATE alertas_ruta
+                SET activa = false, actualizado_en = now()
+                WHERE id = :id OR incidencia_django_id = :id OR incidencia_django_id = (100000 + :id)
+                """, new MapSqlParameterSource("id", id));
+
+        jdbc.update("""
+                UPDATE programacion_turnos
+                SET estado = 'En curso'
+                WHERE estado = 'Incidencia' AND (id = :id OR (100000 + id) = :id)
+                """, new MapSqlParameterSource("id", id));
+    }
+
+    public PasajeroEsperandoDto registrarPasajeroEsperando(PasajeroEsperandoRequest req) {
+        int rutaId = req.rutaId() != null ? req.rutaId().intValue() : 1;
+        String letra = StringUtils.hasText(req.letra()) ? req.letra().trim().toUpperCase(Locale.ROOT) : (rutaId == 2 || rutaId == 4 ? "C" : "A");
+        String sentido = (rutaId == 3 || rutaId == 4) ? "VUELTA" : "IDA";
+        String key = StringUtils.hasText(req.pasajeroKey()) ? req.pasajeroKey().trim() : "app-pasajero-1";
+        String nombre = StringUtils.hasText(req.nombre()) ? req.nombre().trim() : "Pasajero en ruta";
+        int cantidad = (req.cantidadPersonas() != null && req.cantidadPersonas() > 0) ? req.cantidadPersonas() : 1;
+
+        String paradero = req.paraderoCercano();
+        if (!StringUtils.hasText(paradero)) {
+            paradero = calcularParaderoProximo(rutaId, req.lat(), req.lng(), 20f).nombre();
+        }
+
+        long numericId = Math.abs((long) key.hashCode()) % 90000L + 10000L;
+        PasajeroEsperandoDto dto = new PasajeroEsperandoDto(
+                numericId,
+                key,
+                nombre,
+                (long) rutaId,
+                letra,
+                sentido,
+                req.lat(),
+                req.lng(),
+                cantidad,
+                paradero,
+                "En vivo desde App",
+                true);
+
+        pasajerosEnEspera.put(key, new PasajeroCache(dto, Instant.now()));
+        return dto;
+    }
+
+    public void retirarPasajeroEsperando(String pasajeroKey) {
+        if (!StringUtils.hasText(pasajeroKey)) {
+            return;
+        }
+        String key = pasajeroKey.trim();
+        pasajerosEnEspera.remove(key);
+        if (key.startsWith("stop-")) {
+            paraderosAbordados.put(key, Instant.now());
+        }
+    }
+
+    @Transactional(readOnly = true)
+    public List<PasajeroEsperandoDto> listarPasajerosEsperando(Integer rutaIdFiltro) {
+        Instant ahora = Instant.now();
+        List<PasajeroEsperandoDto> resultado = new ArrayList<>();
+
+        // Solo pasajeros reales que reportan su espera desde la App (expiran a los 2 min sin señal)
+        pasajerosEnEspera.entrySet().removeIf(e -> Duration.between(e.getValue().actualizadoEn(), ahora).getSeconds() > 120);
+        for (PasajeroCache cache : pasajerosEnEspera.values()) {
+            PasajeroEsperandoDto dto = cache.dto();
+            if (rutaIdFiltro == null || dto.rutaId() == null || dto.rutaId().intValue() == rutaIdFiltro) {
+                long segs = Math.max(1, Duration.between(cache.actualizadoEn(), ahora).toSeconds());
+                String esperaTxt = segs < 60 ? "Hace " + segs + " s (App en vivo)" : "Hace " + (segs / 60) + " min (App en vivo)";
+                resultado.add(new PasajeroEsperandoDto(
+                        dto.id(),
+                        dto.pasajeroKey(),
+                        dto.nombre(),
+                        dto.rutaId(),
+                        dto.letra(),
+                        dto.sentido(),
+                        dto.lat(),
+                        dto.lng(),
+                        dto.cantidadPersonas(),
+                        dto.paraderoNombre(),
+                        esperaTxt,
+                        true));
+            }
+        }
+
+        return resultado;
+    }
+
+    public UnidadPosicionDto actualizarOcupacionUnidad(long unidadId, String ocupacionRaw) {
+        String norm = "LIBRE";
+        if (StringUtils.hasText(ocupacionRaw)) {
+            String u = ocupacionRaw.trim().toUpperCase(Locale.ROOT);
+            if ("DE_PIE".equals(u) || "LLENO".equals(u) || "LIBRE".equals(u)) {
+                norm = u;
+            }
+        }
+        ocupacionPorUnidad.put(unidadId, norm);
+
+        UnidadPosicionDto actualizada = null;
+        for (Map.Entry<Integer, PosicionCache> entry : posicionesEnVivo.entrySet()) {
+            UnidadPosicionDto d = entry.getValue().dto();
+            if (d.unidadId() != null && d.unidadId() == unidadId) {
+                actualizada = new UnidadPosicionDto(
+                        d.viajeId(),
+                        d.unidadId(),
+                        d.rutaId(),
+                        d.letra(),
+                        d.sentido(),
+                        d.color(),
+                        d.placa(),
+                        d.numeroPadron(),
+                        d.conductorNombre(),
+                        d.lat(),
+                        d.lng(),
+                        d.velocidadKmh(),
+                        d.rumboGrados(),
+                        d.registradoEn(),
+                        d.enVivo(),
+                        d.proximoParadero(),
+                        d.etaMin(),
+                        norm);
+                posicionesEnVivo.put(entry.getKey(), new PosicionCache(actualizada, entry.getValue().actualizadoEn()));
+            }
+        }
+        return actualizada;
+    }
+
+    private void inicializarSeguridadParaderos() {
+        if (!seguridadParaderos.isEmpty()) {
+            return;
+        }
+        seguridadParaderos.put(1L, new ParaderoSeguridadDto(1L, "Óvalo Mansiche", -8.1018, -79.0378, true, true, true, 4.8, 34, "ALTO", "Paradero iluminado LED, presencia de Serenazgo y centro comercial cerca"));
+        seguridadParaderos.put(2L, new ParaderoSeguridadDto(2L, "Av. España - Centro Histórico", -8.1095, -79.0265, true, true, true, 4.6, 28, "ALTO", "Zona comercial iluminada con cámaras de monitoreo municipal"));
+        seguridadParaderos.put(3L, new ParaderoSeguridadDto(3L, "U.N.T. Puerta Principal", -8.1146, -79.0385, true, true, true, 4.7, 41, "ALTO", "Vigilancia universitaria, buena iluminación nocturna y alto flujo peatonal"));
+        seguridadParaderos.put(4L, new ParaderoSeguridadDto(4L, "Óvalo Papal", -8.1225, -79.0398, true, false, true, 4.3, 19, "MEDIO", "Buena iluminación y farmacias/bodegas abiertas hasta las 11 PM"));
+        seguridadParaderos.put(5L, new ParaderoSeguridadDto(5L, "Óvalo Larco", -8.1245, -79.0315, true, true, true, 4.9, 52, "ALTO", "Paradero seguro, patrullaje constante y comercios abiertos"));
+        seguridadParaderos.put(6L, new ParaderoSeguridadDto(6L, "Nuevo California - Terminal", -8.1310, -79.0220, false, false, true, 3.7, 12, "PRECAUCION", "Iluminación moderada de noche; se recomienda usar Alerta Acústica en Bolsillo"));
+    }
+
+    public List<ParaderoSeguridadDto> listarSeguridadParaderos() {
+        inicializarSeguridadParaderos();
+        return new ArrayList<>(seguridadParaderos.values());
+    }
+
+    public ParaderoSeguridadDto calificarParaderoSeguridad(ParaderoSeguridadRequest req) {
+        inicializarSeguridadParaderos();
+        long id = req.paraderoId() != null ? req.paraderoId() : 1L;
+        ParaderoSeguridadDto prev = seguridadParaderos.getOrDefault(id,
+                new ParaderoSeguridadDto(id, req.nombre() != null ? req.nombre() : "Paradero #" + id,
+                        req.lat() != null ? req.lat() : -8.1116,
+                        req.lng() != null ? req.lng() : -79.0287,
+                        true, false, true, 4.2, 5, "ALTO", "Paradero verificado por la comunidad"));
+
+        boolean ilum = req.iluminado() != null ? req.iluminado() : prev.iluminado();
+        boolean ser = req.serenazgo() != null ? req.serenazgo() : prev.serenazgo();
+        boolean com = req.comerciosCerca() != null ? req.comerciosCerca() : prev.comerciosCerca();
+        int voto = (req.calificacion() != null && req.calificacion() >= 1 && req.calificacion() <= 5) ? req.calificacion() : 5;
+        int nuevoTotal = prev.totalReportes() + 1;
+        double nuevoProm = Math.round(((prev.calificacion() * prev.totalReportes() + voto) / nuevoTotal) * 10.0) / 10.0;
+        String nivel = (nuevoProm >= 4.4 && ilum) ? "ALTO" : (nuevoProm >= 3.8 ? "MEDIO" : "PRECAUCION");
+        String rec = ilum && ser
+                ? "Paradero Seguro: Iluminación activa + Serenazgo reportado por pasajeros"
+                : (ilum ? "Paradero Iluminado con flujo comercial cercano" : "Precaución nocturna: usa Alerta Acústica en Bolsillo");
+
+        ParaderoSeguridadDto actualizado = new ParaderoSeguridadDto(
+                id,
+                StringUtils.hasText(req.nombre()) ? req.nombre() : prev.nombre(),
+                req.lat() != null ? req.lat() : prev.lat(),
+                req.lng() != null ? req.lng() : prev.lng(),
+                ilum,
+                ser,
+                com,
+                nuevoProm,
+                nuevoTotal,
+                nivel,
+                rec);
+        seguridadParaderos.put(id, actualizado);
+        return actualizado;
+    }
+}

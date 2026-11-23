@@ -22,4 +22,8 @@ public class Empresa {
     private String ruc;
 
     private String telefono;
+
+    public Integer getId() {
+        return id;
+    }
 }

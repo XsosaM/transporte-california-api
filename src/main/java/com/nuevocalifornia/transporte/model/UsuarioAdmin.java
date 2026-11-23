@@ -37,4 +37,24 @@ public class UsuarioAdmin {
 
     @Column(nullable = false)
     private Boolean activo;
+
+    public String getUsername() {
+        return username;
+    }
+
+    public String getPasswordHash() {
+        return passwordHash;
+    }
+
+    public RolUsuario getRol() {
+        return rol;
+    }
+
+    public boolean isActivo() {
+        return Boolean.TRUE.equals(activo);
+    }
+
+    public Empresa getEmpresa() {
+        return empresa;
+    }
 }
