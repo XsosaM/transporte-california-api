@@ -67,6 +67,18 @@ public class ConductorOperacionController {
         return service.listarPosicionesUnidades(rutaId);
     }
 
+    @PostMapping("/unidades/colaborativo")
+    public UnidadPosicionDto registrarBusColaborativo(
+            @RequestBody ColaborativoBusRequest request) {
+        return service.registrarBusColaborativo(request);
+    }
+
+    @DeleteMapping("/unidades/colaborativo/{sessionKey}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void retirarBusColaborativo(@PathVariable String sessionKey) {
+        service.retirarBusColaborativo(sessionKey);
+    }
+
     @GetMapping("/unidades/pasajeros-esperando")
     public List<PasajeroEsperandoDto> listarPasajerosEsperando(
             @RequestParam(required = false) Integer rutaId) {

@@ -40,6 +40,7 @@ public class ConductorOperacionService {
     private final AlertaRutaRepository alertaRutaRepository;
 
     private final Map<Integer, PosicionCache> posicionesEnVivo = new ConcurrentHashMap<>();
+    private final Map<String, PosicionCache> busesColaborativos = new ConcurrentHashMap<>();
     private final Map<String, PasajeroCache> pasajerosEnEspera = new ConcurrentHashMap<>();
     private final Map<String, Instant> paraderosAbordados = new ConcurrentHashMap<>();
     private final Map<Long, String> ocupacionPorUnidad = new ConcurrentHashMap<>();
@@ -604,7 +605,67 @@ public class ConductorOperacionService {
             }
         }
 
-        return new ArrayList<>(resultado.values());
+        // 3. Buses compartidos en tiempo real por pasajeros a bordo (Modo Crowdsourcing estilo Waze/Moovit, TTL 90s)
+        busesColaborativos.entrySet().removeIf(entry ->
+                Duration.between(entry.getValue().actualizadoEn(), ahora).getSeconds() > 90);
+        List<UnidadPosicionDto> listaFinal = new ArrayList<>(resultado.values());
+        busesColaborativos.values().forEach(cache -> {
+            UnidadPosicionDto d = cache.dto();
+            if (rutaId == null || d.rutaId().intValue() == rutaId) {
+                listaFinal.add(d);
+            }
+        });
+
+        return listaFinal;
+    }
+
+    public UnidadPosicionDto registrarBusColaborativo(ColaborativoBusRequest req) {
+        if (req == null || !StringUtils.hasText(req.sessionKey())) {
+            throw new IllegalArgumentException("sessionKey es obligatorio para compartir viaje a bordo");
+        }
+        String key = req.sessionKey().trim();
+        long rutaId = req.rutaId() != null ? req.rutaId() : 1L;
+        String letra = StringUtils.hasText(req.letra()) ? req.letra().trim().toUpperCase(Locale.ROOT) : "A";
+        String sentido = StringUtils.hasText(req.sentido()) ? req.sentido().trim().toUpperCase(Locale.ROOT) : "IDA";
+        String color = StringUtils.hasText(req.color()) ? req.color().trim() : "#A855F7";
+        float velKmh = req.velocidadKmh() != null && req.velocidadKmh() >= 0f ? req.velocidadKmh() : 0f;
+        int rumbo = req.rumboGrados() != null ? req.rumboGrados() : 0;
+        String ocupacion = StringUtils.hasText(req.ocupacion()) ? req.ocupacion().trim().toUpperCase(Locale.ROOT) : "LIBRE";
+
+        // Retirar automáticamente de la lista de "pasajeros esperando" ya que acaba de subir al bus
+        pasajerosEnEspera.remove(key);
+
+        ParaderoProximoInfo proximo = calcularParaderoProximo((int) rutaId, req.lat(), req.lng(), velKmh);
+        long virtualId = -(Math.abs((long) key.hashCode()) + 1000L);
+
+        UnidadPosicionDto dto = new UnidadPosicionDto(
+                virtualId,
+                virtualId,
+                rutaId,
+                letra,
+                sentido,
+                color,
+                "COMUNIDAD",
+                "A BORDO",
+                "Reportado por comunidad",
+                req.lat(),
+                req.lng(),
+                velKmh,
+                rumbo,
+                OffsetDateTime.now(LIMA).toString(),
+                true,
+                proximo.nombre(),
+                proximo.etaMin(),
+                ocupacion);
+
+        busesColaborativos.put(key, new PosicionCache(dto, Instant.now()));
+        return dto;
+    }
+
+    public void retirarBusColaborativo(String sessionKey) {
+        if (StringUtils.hasText(sessionKey)) {
+            busesColaborativos.remove(sessionKey.trim());
+        }
     }
 
     private int calcularRumbo(double lat1, double lng1, double lat2, double lng2) {

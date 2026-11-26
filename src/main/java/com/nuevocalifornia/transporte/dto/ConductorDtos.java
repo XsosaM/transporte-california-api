@@ -127,6 +127,19 @@ public final class ConductorDtos {
             String ocupacion) {
     }
 
+    public record ColaborativoBusRequest(
+            String sessionKey,
+            Long rutaId,
+            String letra,
+            String sentido,
+            String color,
+            double lat,
+            double lng,
+            Float velocidadKmh,
+            Integer rumboGrados,
+            String ocupacion) {
+    }
+
     public record ParaderoSeguridadDto(
             Long paraderoId,
             String nombre,
