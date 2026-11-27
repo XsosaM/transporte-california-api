@@ -433,12 +433,8 @@ public class ConductorOperacionService {
                         """, new MapSqlParameterSource()
                         .addValue("otroId", otroId)
                         .addValue("ahora", Time.valueOf(ahora)));
-                alertaRutaRepository.retirar(100000 + otroId);
             }
         }
-
-        // Also close any active driver incident on this shift
-        alertaRutaRepository.retirar(100000 + turnoId);
 
         List<Map<String, Object>> rows = jdbc.queryForList("""
                 SELECT hora_salida_programada, hora_llegada_estimada, hora_salida_real, hora_llegada_real
@@ -813,7 +809,7 @@ public class ConductorOperacionService {
                 ? req.descripcion().trim() + " (Reportado por conductor: " + conductor + ")"
                 : etiquetaTipo + " reportada en tiempo real por el conductor " + conductor + " desde la unidad " + placa + ".";
 
-        int incidenciaDjangoId = 100000 + turnoId;
+        int incidenciaDjangoId = 100000 + (int) (System.currentTimeMillis() / 1000 % 800000);
         OffsetDateTime ahora = OffsetDateTime.now(LIMA);
         AlertaRutaRequest alertaReq = new AlertaRutaRequest(
                 rutaId,
