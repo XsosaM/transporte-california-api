@@ -205,11 +205,11 @@ public class ConsultaPasajeroRepository {
                         PARTITION BY ruta_id ORDER BY distancia_origen, orden
                     ) AS fila
                     FROM paradas
-                    WHERE tipo IN ('Subida', 'Ambos')
+                    WHERE tipo IS NULL OR tipo IN ('Subida', 'Ambos', 'INICIAL', 'INTERMEDIO')
                 ),
                 subida AS (
                     SELECT * FROM subida_rankeada
-                    WHERE fila = 1 AND distancia_origen <= :radio
+                    WHERE fila = 1 AND distancia_origen <= GREATEST(:radio, 5000)
                 ),
                 bajada_rankeada AS (
                     SELECT s.ruta_id, s.letra_identificador, s.sentido, s.tarifa_regular, s.color_ruta,
@@ -223,40 +223,36 @@ public class ConsultaPasajeroRepository {
                            ) AS fila_bajada
                     FROM subida s
                     JOIN paradas p ON p.ruta_id = s.ruta_id AND p.orden > s.orden
-                    WHERE p.tipo IN ('Bajada', 'Ambos')
+                    WHERE p.tipo IS NULL OR p.tipo IN ('Bajada', 'Ambos', 'INTERMEDIO', 'FINAL')
                 ),
                 elegidas AS (
                     SELECT *, distancia_destino AS caminata_destino
                     FROM bajada_rankeada
-                    WHERE fila_bajada = 1 AND distancia_destino <= :radio
+                    WHERE fila_bajada = 1 AND distancia_destino <= GREATEST(:radio, 5000)
+                ),
+                calculadas AS (
+                    SELECT ruta_id, letra_identificador, sentido, tarifa_regular, color_ruta,
+                           subida_id, subida_nombre,
+                           ST_Y(subida_geom) AS subida_lat, ST_X(subida_geom) AS subida_lng,
+                           bajada_id, bajada_nombre,
+                           ST_Y(bajada_geom) AS bajada_lat, ST_X(bajada_geom) AS bajada_lng,
+                           round(distancia_origen + caminata_destino)::bigint AS distancia_a_pie_m,
+                           ceil((distancia_origen + caminata_destino) / :velocidadAPie)::integer AS tiempo_a_pie_min,
+                           orden_bajada - orden_subida AS paradas,
+                           GREATEST(1, ceil(
+                               ST_Length(ST_LineSubstring(
+                                   geom_trazado,
+                                   LEAST(ST_LineLocatePoint(geom_trazado, subida_geom),
+                                         ST_LineLocatePoint(geom_trazado, bajada_geom)),
+                                   GREATEST(ST_LineLocatePoint(geom_trazado, subida_geom),
+                                            ST_LineLocatePoint(geom_trazado, bajada_geom))
+                               )::geography) / :velocidadBusMMin
+                           )::integer) AS tiempo_en_bus_min
+                    FROM elegidas
                 )
-                SELECT ruta_id, letra_identificador, sentido, tarifa_regular, color_ruta,
-                       subida_id, subida_nombre,
-                       ST_Y(subida_geom) AS subida_lat, ST_X(subida_geom) AS subida_lng,
-                       bajada_id, bajada_nombre,
-                       ST_Y(bajada_geom) AS bajada_lat, ST_X(bajada_geom) AS bajada_lng,
-                       round(distancia_origen + caminata_destino)::bigint AS distancia_a_pie_m,
-                       ceil((distancia_origen + caminata_destino) / :velocidadAPie)::integer AS tiempo_a_pie_min,
-                       orden_bajada - orden_subida AS paradas,
-                       ceil(
-                           ST_Length(ST_LineSubstring(
-                               geom_trazado,
-                               LEAST(ST_LineLocatePoint(geom_trazado, subida_geom),
-                                     ST_LineLocatePoint(geom_trazado, bajada_geom)),
-                               GREATEST(ST_LineLocatePoint(geom_trazado, subida_geom),
-                                        ST_LineLocatePoint(geom_trazado, bajada_geom))
-                           )::geography) / :velocidadBusMMin
-                       )::integer AS tiempo_en_bus_min
-                FROM elegidas
-                ORDER BY tiempo_a_pie_min + ceil(
-                    ST_Length(ST_LineSubstring(
-                        geom_trazado,
-                        LEAST(ST_LineLocatePoint(geom_trazado, subida_geom),
-                              ST_LineLocatePoint(geom_trazado, bajada_geom)),
-                        GREATEST(ST_LineLocatePoint(geom_trazado, subida_geom),
-                                 ST_LineLocatePoint(geom_trazado, bajada_geom))
-                    )::geography) / :velocidadBusMMin
-                ), distancia_a_pie_m, ruta_id
+                SELECT *
+                FROM calculadas
+                ORDER BY (tiempo_a_pie_min + tiempo_en_bus_min) ASC, distancia_a_pie_m ASC, ruta_id ASC
                 """;
         double velocidadBusMMin = velocidadBusKmH * 1000.0 / 60.0;
         MapSqlParameterSource params = new MapSqlParameterSource()
