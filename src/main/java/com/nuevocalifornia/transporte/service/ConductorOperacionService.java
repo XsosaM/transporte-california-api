@@ -40,6 +40,7 @@ public class ConductorOperacionService {
     private final AlertaRutaRepository alertaRutaRepository;
 
     private final Map<Integer, PosicionCache> posicionesEnVivo = new ConcurrentHashMap<>();
+    private final java.util.Set<Integer> turnosFinalizados = ConcurrentHashMap.newKeySet();
     private final Map<String, PosicionCache> busesColaborativos = new ConcurrentHashMap<>();
     private final Map<String, PasajeroCache> pasajerosEnEspera = new ConcurrentHashMap<>();
     private final Map<String, Instant> paraderosAbordados = new ConcurrentHashMap<>();
@@ -356,6 +357,7 @@ public class ConductorOperacionService {
             throw new RecursoNoEncontradoException("No se encontró el turno " + turnoId);
         }
 
+        turnosFinalizados.remove(turnoId);
         sembrarPosicionInicialTurno(turnoId);
 
         List<TurnoConductorDto> list = jdbc.query("""
@@ -386,6 +388,15 @@ public class ConductorOperacionService {
     @Transactional
     public ResumenVueltaDto finalizarVuelta(int turnoId) {
         LocalTime ahora = LocalTime.now(LIMA).withNano(0);
+        // 1. Marcar inmediatamente como finalizado en memoria para bloquear cualquier ping GPS rezagado
+        turnosFinalizados.add(turnoId);
+        posicionesEnVivo.remove(turnoId);
+
+        // 2. Actualizar el turno y cualquier otro turno que hubiera quedado 'En curso' de la misma unidad/conductor hoy
+        List<Map<String, Object>> meta = jdbc.queryForList(
+                "SELECT unidad_id, personal_id, fecha FROM programacion_turnos WHERE id = :turnoId",
+                new MapSqlParameterSource("turnoId", turnoId));
+
         jdbc.update("""
                 UPDATE programacion_turnos
                 SET estado = 'Completado',
@@ -396,7 +407,36 @@ public class ConductorOperacionService {
                 .addValue("turnoId", turnoId)
                 .addValue("ahora", Time.valueOf(ahora)));
 
-        posicionesEnVivo.remove(turnoId);
+        if (!meta.isEmpty()) {
+            Map<String, Object> m = meta.getFirst();
+            Object uId = m.get("unidad_id");
+            Object pId = m.get("personal_id");
+            Object fec = m.get("fecha");
+            List<Integer> otrosTurnos = jdbc.queryForList("""
+                    SELECT id FROM programacion_turnos
+                    WHERE fecha = :fec
+                      AND estado IN ('En curso', 'Incidencia')
+                      AND (unidad_id = :uId OR personal_id = :pId)
+                    """, new MapSqlParameterSource()
+                    .addValue("fec", fec)
+                    .addValue("uId", uId)
+                    .addValue("pId", pId), Integer.class);
+            for (Integer otroId : otrosTurnos) {
+                turnosFinalizados.add(otroId);
+                posicionesEnVivo.remove(otroId);
+                jdbc.update("""
+                        UPDATE programacion_turnos
+                        SET estado = 'Completado',
+                            hora_salida_real = COALESCE(hora_salida_real, hora_salida_programada),
+                            hora_llegada_real = COALESCE(hora_llegada_real, :ahora)
+                        WHERE id = :otroId
+                        """, new MapSqlParameterSource()
+                        .addValue("otroId", otroId)
+                        .addValue("ahora", Time.valueOf(ahora)));
+                alertaRutaRepository.retirar(100000 + otroId);
+            }
+        }
+
         // Also close any active driver incident on this shift
         alertaRutaRepository.retirar(100000 + turnoId);
 
@@ -434,6 +474,25 @@ public class ConductorOperacionService {
             return;
         }
         int turnoId = request.turnoId();
+        // Si la vuelta ya fue finalizada por el conductor, ignorar cualquier paquete GPS rezagado en vuelo
+        if (turnosFinalizados.contains(turnoId)) {
+            posicionesEnVivo.remove(turnoId);
+            return;
+        }
+
+        List<String> estados = jdbc.queryForList(
+                "SELECT estado FROM programacion_turnos WHERE id = :turnoId",
+                new MapSqlParameterSource("turnoId", turnoId),
+                String.class);
+        if (!estados.isEmpty()) {
+            String est = String.valueOf(estados.getFirst()).trim();
+            if ("Completado".equalsIgnoreCase(est) || "Cancelado".equalsIgnoreCase(est)) {
+                turnosFinalizados.add(turnoId);
+                posicionesEnVivo.remove(turnoId);
+                return;
+            }
+        }
+
         PosicionItem ultima = request.posiciones().getLast();
 
         // Ensure shift is marked 'En curso' if it was 'Programado'
@@ -575,37 +634,37 @@ public class ConductorOperacionService {
         Instant ahora = Instant.now();
         Map<Integer, UnidadPosicionDto> resultado = new LinkedHashMap<>();
 
-        // 1. Posiciones GPS reportadas desde la App del Conductor (válidas hasta por 30 minutos de turno activo)
-        posicionesEnVivo.forEach((turnoId, cache) -> {
-            long segs = Duration.between(cache.actualizadoEn(), ahora).getSeconds();
-            if (segs <= 1800) {
-                UnidadPosicionDto d = cache.dto();
-                if (rutaId == null || d.rutaId().intValue() == rutaId) {
-                    resultado.put(turnoId, d);
-                }
-            }
-        });
+        // 0. Limpiar de inmediato cualquier turno finalizado o sin latido GPS reciente (> 45 segundos)
+        posicionesEnVivo.entrySet().removeIf(entry ->
+                turnosFinalizados.contains(entry.getKey())
+                        || Duration.between(entry.getValue().actualizadoEn(), ahora).getSeconds() > 45);
 
-        // 2. Si hay un turno 'En curso' para hoy en la BD que aún no tiene ping GPS en memoria, ubicarlo en su inicio
-        if (resultado.isEmpty()) {
-            LocalDate hoy = LocalDate.now(LIMA);
-            List<Integer> turnosEnCurso = jdbc.queryForList("""
+        if (!posicionesEnVivo.isEmpty()) {
+            List<Integer> idsEnMemoria = new ArrayList<>(posicionesEnVivo.keySet());
+            List<Integer> idsActivosBd = jdbc.queryForList("""
                     SELECT id FROM programacion_turnos
-                    WHERE estado = 'En curso' AND fecha = :hoy
-                    ORDER BY id DESC LIMIT 1
-                    """, new MapSqlParameterSource("hoy", hoy), Integer.class);
-            for (Integer tId : turnosEnCurso) {
-                sembrarPosicionInicialTurno(tId);
-                if (posicionesEnVivo.containsKey(tId)) {
-                    UnidadPosicionDto d = posicionesEnVivo.get(tId).dto();
-                    if (rutaId == null || d.rutaId().intValue() == rutaId) {
-                        resultado.put(tId, d);
-                    }
+                    WHERE id IN (:ids)
+                      AND estado IN ('En curso', 'Incidencia')
+                    """, new MapSqlParameterSource("ids", idsEnMemoria), Integer.class);
+            java.util.Set<Integer> activosSet = new java.util.HashSet<>(idsActivosBd);
+
+            for (Integer tId : idsEnMemoria) {
+                if (!activosSet.contains(tId)) {
+                    posicionesEnVivo.remove(tId);
+                    turnosFinalizados.add(tId);
                 }
             }
         }
 
-        // 3. Buses compartidos en tiempo real por pasajeros a bordo (Modo Crowdsourcing estilo Waze/Moovit, TTL 90s)
+        // 1. Posiciones GPS reales y verificadas en curso desde la App del Conductor
+        posicionesEnVivo.forEach((turnoId, cache) -> {
+            UnidadPosicionDto d = cache.dto();
+            if (rutaId == null || d.rutaId().intValue() == rutaId) {
+                resultado.put(turnoId, d);
+            }
+        });
+
+        // 2. Buses compartidos en tiempo real por pasajeros a bordo (Modo Crowdsourcing estilo Waze/Moovit, TTL 90s)
         busesColaborativos.entrySet().removeIf(entry ->
                 Duration.between(entry.getValue().actualizadoEn(), ahora).getSeconds() > 90);
         List<UnidadPosicionDto> listaFinal = new ArrayList<>(resultado.values());
