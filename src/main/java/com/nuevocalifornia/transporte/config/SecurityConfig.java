@@ -78,6 +78,9 @@ public class SecurityConfig {
                                 "/api/v1/unidades/**",
                                 "/api/v1/conductor/**",
                                 "/api/v1/app/**",
+                                "/api/v1/telemetria/**",
+                                "/api/telemetria/**",
+                                "/api/notificaciones/**",
                                 "/api/v1/integraciones/django/**").permitAll()
                         .requestMatchers("/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**").permitAll()
                         .requestMatchers("/api/v1/admin/asignaciones-diarias")

@@ -38,6 +38,7 @@ public class ConductorOperacionService {
     private final PasswordEncoder passwordEncoder;
     private final JwtService jwtService;
     private final AlertaRutaRepository alertaRutaRepository;
+    private final TelemetriaInteligenteService telemetriaService;
 
     private final Map<Integer, PosicionCache> posicionesEnVivo = new ConcurrentHashMap<>();
     private final java.util.Set<Integer> turnosFinalizados = ConcurrentHashMap.newKeySet();
@@ -61,11 +62,13 @@ public class ConductorOperacionService {
             NamedParameterJdbcTemplate jdbc,
             PasswordEncoder passwordEncoder,
             JwtService jwtService,
-            AlertaRutaRepository alertaRutaRepository) {
+            AlertaRutaRepository alertaRutaRepository,
+            TelemetriaInteligenteService telemetriaService) {
         this.jdbc = jdbc;
         this.passwordEncoder = passwordEncoder;
         this.jwtService = jwtService;
         this.alertaRutaRepository = alertaRutaRepository;
+        this.telemetriaService = telemetriaService;
     }
 
     @Transactional
@@ -568,6 +571,52 @@ public class ConductorOperacionService {
 
         ParaderoProximoInfo proximo = calcularParaderoProximo((int) rutaId, lat, lng, velocidadKmh);
         String ocupacionActual = ocupacionPorUnidad.getOrDefault(unidadId, "LIBRE");
+        int etaEfectivo = proximo.etaMin();
+
+        // Delegar análisis al Microservicio de Telemetría Inteligente (con fallback seguro si está inactivo)
+        try {
+            Map<String, Object> pulsoPayload = new LinkedHashMap<>();
+            pulsoPayload.put("turnoId", turnoId);
+            pulsoPayload.put("unidadId", unidadId);
+            pulsoPayload.put("placa", placa);
+            pulsoPayload.put("conductor", conductor);
+            pulsoPayload.put("rutaId", rutaId);
+            pulsoPayload.put("letra", letra);
+            pulsoPayload.put("sentido", sentido);
+            pulsoPayload.put("lat", lat);
+            pulsoPayload.put("lng", lng);
+            pulsoPayload.put("velocidadKmh", velocidadKmh != null ? velocidadKmh : 24.0f);
+            pulsoPayload.put("distanciaParaderoM", proximo.etaMin() * 320.0);
+            pulsoPayload.put("proximoParadero", proximo.nombre());
+
+            Map<String, Object> telemetriaResp = telemetriaService.analizarPulsoGps(pulsoPayload);
+            if (telemetriaResp.get("etaDinamicoMin") instanceof Number nEta) {
+                etaEfectivo = Math.max(1, nEta.intValue());
+            }
+            if (Boolean.TRUE.equals(telemetriaResp.get("alertaGenerada"))
+                    && telemetriaResp.get("alerta") instanceof Map<?, ?> alertaMap) {
+                OffsetDateTime ahoraAlerta = OffsetDateTime.now(LIMA);
+                String catAlerta = String.valueOf(alertaMap.get("categoria"));
+                String sevAlerta = String.valueOf(alertaMap.get("severidad"));
+                String titAlerta = String.valueOf(alertaMap.get("titulo"));
+                String descAlerta = String.valueOf(alertaMap.get("descripcion"));
+                String ubicAlerta = String.format(Locale.US, "Cerca de %s (%.5f, %.5f) · Unidad %s",
+                        proximo.nombre(), lat, lng, placa);
+                int idAlertaAuto = 200000 + (int) (System.currentTimeMillis() / 1000 % 700000);
+                alertaRutaRepository.guardar(idAlertaAuto, new AlertaRutaRequest(
+                        (int) rutaId,
+                        catAlerta,
+                        sevAlerta,
+                        titAlerta.length() > 150 ? titAlerta.substring(0, 150) : titAlerta,
+                        descAlerta,
+                        ubicAlerta.length() > 200 ? ubicAlerta.substring(0, 200) : ubicAlerta,
+                        ahoraAlerta,
+                        ahoraAlerta.plusHours(2),
+                        true));
+            }
+        } catch (Exception ignored) {
+            // Nunca interrumpe la operación principal de GPS
+        }
 
         UnidadPosicionDto dto = new UnidadPosicionDto(
                 (long) turnoId,
@@ -586,7 +635,7 @@ public class ConductorOperacionService {
                 StringUtils.hasText(registradoEn) ? registradoEn : OffsetDateTime.now(LIMA).toString(),
                 true,
                 proximo.nombre(),
-                proximo.etaMin(),
+                etaEfectivo,
                 ocupacionActual);
 
         posicionesEnVivo.put(turnoId, new PosicionCache(dto, Instant.now()));
@@ -909,6 +958,19 @@ public class ConductorOperacionService {
                         esperaTxt,
                         true));
             }
+        }
+
+        try {
+            List<Map<String, Object>> payloadDemanda = resultado.stream().map(p -> {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("pasajeroKey", p.pasajeroKey());
+                m.put("paraderoNombre", p.paraderoNombre() != null ? p.paraderoNombre() : "En corredor de ruta");
+                m.put("cantidadPersonas", p.cantidadPersonas());
+                m.put("letra", p.letra());
+                return m;
+            }).toList();
+            telemetriaService.analizarDemandaParaderos(payloadDemanda);
+        } catch (Exception ignored) {
         }
 
         return resultado;
