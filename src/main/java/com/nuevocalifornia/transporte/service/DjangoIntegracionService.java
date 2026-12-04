@@ -8,6 +8,8 @@ import java.time.LocalTime;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -29,6 +31,23 @@ public class DjangoIntegracionService {
         this.jdbc = jdbc;
         this.passwordEncoder = passwordEncoder;
         this.conductorOperacionService = conductorOperacionService;
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    public void asegurarEsquemaUsuariosConductores() {
+        try {
+            Integer maxLen = jdbc.queryForObject("""
+                    SELECT character_maximum_length
+                    FROM information_schema.columns
+                    WHERE table_name = 'usuarios_conductores' AND column_name = 'username'
+                    """, new MapSqlParameterSource(), Integer.class);
+            if (maxLen != null && maxLen < 120) {
+                jdbc.getJdbcOperations().execute(
+                        "ALTER TABLE usuarios_conductores ALTER COLUMN username TYPE VARCHAR(120)");
+            }
+        } catch (Exception ignored) {
+            // Ya soporta correos/usuarios largos o no requiere migración
+        }
     }
 
     public record UnidadSyncRequest(
@@ -284,13 +303,6 @@ public class DjangoIntegracionService {
         boolean cuentaActiva = "Activo".equalsIgnoreCase(estadoBd);
 
         if (personalId != null) {
-            try {
-                jdbc.getJdbcOperations().execute(
-                        "ALTER TABLE usuarios_conductores ALTER COLUMN username TYPE VARCHAR(120)");
-            } catch (Exception ignored) {
-                // La columna ya soporta 120 caracteres o no requiere alteración
-            }
-
             List<Integer> cuentas = jdbc.queryForList(
                     "SELECT id FROM usuarios_conductores WHERE personal_id = :pid LIMIT 1",
                     new MapSqlParameterSource("pid", personalId),
