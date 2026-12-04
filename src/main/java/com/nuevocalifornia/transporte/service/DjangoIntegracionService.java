@@ -468,6 +468,75 @@ public class DjangoIntegracionService {
                 new MapSqlParameterSource(), Integer.class);
     }
 
+    @Transactional
+    public Map<String, Object> eliminarConductor(String dniRaw) {
+        String dni = dniRaw != null ? dniRaw.replaceAll("[^0-9]", "") : "";
+        if (dni.length() > 8) dni = dni.substring(0, 8);
+        while (dni.length() < 8) dni = "0" + dni;
+
+        List<Integer> ids = jdbc.queryForList(
+                "SELECT id FROM personal WHERE dni = :dni AND rol = 'Conductor' LIMIT 1",
+                new MapSqlParameterSource("dni", dni),
+                Integer.class);
+        if (ids.isEmpty()) {
+            return Map.of("eliminado", true, "dni", dni);
+        }
+        Integer pid = ids.getFirst();
+        Integer turnosCount = jdbc.queryForObject(
+                "SELECT count(*) FROM programacion_turnos WHERE personal_id = :pid",
+                new MapSqlParameterSource("pid", pid),
+                Integer.class);
+        if (turnosCount != null && turnosCount > 0) {
+            return Map.of("eliminado", false, "dni", dni, "motivo", "El conductor tiene turnos asociados");
+        }
+        jdbc.update("DELETE FROM usuarios_conductores WHERE personal_id = :pid",
+                new MapSqlParameterSource("pid", pid));
+        jdbc.update("DELETE FROM personal WHERE id = :pid",
+                new MapSqlParameterSource("pid", pid));
+        return Map.of("eliminado", true, "dni", dni);
+    }
+
+    @Transactional
+    public Map<String, Object> eliminarUnidad(String placaRaw) {
+        String placa = placaRaw != null ? placaRaw.trim().toUpperCase(Locale.ROOT) : "";
+        List<Integer> ids = jdbc.queryForList(
+                "SELECT id FROM unidades WHERE upper(placa) = :placa LIMIT 1",
+                new MapSqlParameterSource("placa", placa),
+                Integer.class);
+        if (ids.isEmpty()) {
+            return Map.of("eliminado", true, "placa", placa);
+        }
+        Integer uid = ids.getFirst();
+        Integer turnosCount = jdbc.queryForObject(
+                "SELECT count(*) FROM programacion_turnos WHERE unidad_id = :uid",
+                new MapSqlParameterSource("uid", uid),
+                Integer.class);
+        if (turnosCount != null && turnosCount > 0) {
+            return Map.of("eliminado", false, "placa", placa, "motivo", "La unidad tiene turnos asociados");
+        }
+        jdbc.update("DELETE FROM unidades WHERE id = :uid",
+                new MapSqlParameterSource("uid", uid));
+        return Map.of("eliminado", true, "placa", placa);
+    }
+
+    @Transactional
+    public Map<String, Object> eliminarTurno(LocalDate fecha, String driverDni, LocalTime horaSalida) {
+        String dni = driverDni != null ? driverDni.replaceAll("[^0-9]", "") : "";
+        if (dni.length() > 8) dni = dni.substring(0, 8);
+        while (dni.length() < 8) dni = "0" + dni;
+
+        int deleted = jdbc.update("""
+                DELETE FROM programacion_turnos
+                WHERE fecha = :fecha
+                  AND hora_salida_programada = :hora
+                  AND personal_id IN (SELECT id FROM personal WHERE dni = :dni)
+                """, new MapSqlParameterSource()
+                .addValue("fecha", Date.valueOf(fecha))
+                .addValue("hora", Time.valueOf(horaSalida.withSecond(0).withNano(0)))
+                .addValue("dni", dni));
+        return Map.of("eliminado", deleted > 0, "registrosEliminados", deleted);
+    }
+
     private Integer resolverPersonalId(String dni) {
         if (StringUtils.hasText(dni)) {
             List<Integer> ids = jdbc.queryForList(
