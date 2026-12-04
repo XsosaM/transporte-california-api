@@ -241,12 +241,23 @@ public class ConductorOperacionService {
         LocalDate soatVenc = rs.getObject("fecha_soat_vencimiento", LocalDate.class);
         LocalDate revVenc = rs.getObject("fecha_revision_tecnica_vencimiento", LocalDate.class);
         LocalDate licVenc = rs.getObject("licencia_vencimiento", LocalDate.class);
+        String unidadEstado = rs.getString("unidad_estado");
+        String personalEstado = rs.getString("personal_estado");
 
         boolean completado = "Completado".equalsIgnoreCase(estadoBd);
-        boolean puedeIniciar = !completado;
+        boolean cancelado = "Cancelado".equalsIgnoreCase(estadoBd);
+        boolean puedeIniciar = !completado && !cancelado;
         String motivo = null;
         if (completado) {
             motivo = "La vuelta ya fue completada";
+        } else if (cancelado) {
+            motivo = "El turno fue cancelado";
+        } else if (unidadEstado != null && !"Activo".equalsIgnoreCase(unidadEstado)) {
+            puedeIniciar = false;
+            motivo = "Unidad no operativa (" + unidadEstado + ")";
+        } else if (personalEstado != null && !"Activo".equalsIgnoreCase(personalEstado)) {
+            puedeIniciar = false;
+            motivo = "Conductor no habilitado (" + personalEstado + ")";
         } else if (soatVenc != null && soatVenc.isBefore(hoy)) {
             puedeIniciar = false;
             motivo = "SOAT de la unidad vencido";
@@ -290,9 +301,18 @@ public class ConductorOperacionService {
         return switch (estadoBd.trim().toLowerCase(Locale.ROOT)) {
             case "en curso" -> "EN_CURSO";
             case "completado" -> "COMPLETADO";
+            case "cancelado" -> "CANCELADO";
             case "incidencia" -> "INCIDENCIA";
             default -> "PROGRAMADO";
         };
+    }
+
+    public void retirarPosicionPorUnidad(long unidadId) {
+        posicionesEnVivo.entrySet().removeIf(entry -> {
+            PosicionCache cache = entry.getValue();
+            return cache != null && cache.dto() != null && cache.dto().unidadId() != null
+                    && cache.dto().unidadId() == unidadId;
+        });
     }
 
     private Integer resolverPersonalConductorId(String dniAutenticado) {

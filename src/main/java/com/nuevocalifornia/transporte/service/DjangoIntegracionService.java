@@ -221,6 +221,16 @@ public class DjangoIntegracionService {
                     RETURNING id
                     """, params, Integer.class);
         }
+        if (id != null && !"Activo".equalsIgnoreCase(estadoBd)) {
+            jdbc.update("""
+                    UPDATE programacion_turnos
+                    SET estado = 'Cancelado',
+                        hora_llegada_real = COALESCE(hora_llegada_real, CURRENT_TIME)
+                    WHERE unidad_id = :uid
+                      AND estado IN ('Programado', 'En curso')
+                    """, new MapSqlParameterSource("uid", id));
+            conductorOperacionService.retirarPosicionPorUnidad(id.longValue());
+        }
         return Map.of("id", id != null ? id : 0, "placa", placa, "estado", estadoBd);
     }
 
@@ -347,6 +357,16 @@ public class DjangoIntegracionService {
                             .addValue("activo", cuentaActiva));
                 }
             }
+        }
+
+        if (personalId != null && !cuentaActiva) {
+            jdbc.update("""
+                    UPDATE programacion_turnos
+                    SET estado = 'Cancelado',
+                        hora_llegada_real = COALESCE(hora_llegada_real, CURRENT_TIME)
+                    WHERE personal_id = :pid
+                      AND estado IN ('Programado', 'En curso')
+                    """, new MapSqlParameterSource("pid", personalId));
         }
 
         return Map.of(
