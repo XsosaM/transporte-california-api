@@ -302,6 +302,7 @@ public class DjangoIntegracionService {
         String estadoBd = switch (req.status() != null ? req.status().toLowerCase(Locale.ROOT) : "scheduled") {
             case "in_progress", "en curso", "en ruta" -> "En curso";
             case "completed", "completado", "finalizado" -> "Completado";
+            case "cancelled", "cancelado" -> "Cancelado";
             case "incidencia" -> "Incidencia";
             default -> "Programado";
         };

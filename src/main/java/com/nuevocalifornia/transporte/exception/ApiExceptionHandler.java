@@ -22,6 +22,7 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.HandlerMethodValidationException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 @RestControllerAdvice
 public class ApiExceptionHandler {
@@ -33,6 +34,18 @@ public class ApiExceptionHandler {
     public ResponseEntity<ErrorResponse> manejarNoEncontrado(
             RecursoNoEncontradoException exception, HttpServletRequest request) {
         return respuesta(HttpStatus.NOT_FOUND, exception.getMessage(), request);
+    }
+
+    @ExceptionHandler(NoResourceFoundException.class)
+    public ResponseEntity<ErrorResponse> manejarRutaNoEncontrada(
+            NoResourceFoundException exception, HttpServletRequest request) {
+        return respuesta(HttpStatus.NOT_FOUND, "El recurso solicitado no existe", request);
+    }
+
+    @ExceptionHandler(IllegalStateException.class)
+    public ResponseEntity<ErrorResponse> manejarEstadoInvalido(
+            IllegalStateException exception, HttpServletRequest request) {
+        return respuesta(HttpStatus.CONFLICT, exception.getMessage(), request);
     }
 
     @ExceptionHandler(AlertaRutaRepository.RutaAlertaNoDisponibleException.class)

@@ -164,16 +164,22 @@ public class ConsultaPasajeroRepository {
                 LEFT JOIN rutas r ON r.id = rp.ruta_id AND r.activa = true
                 LEFT JOIN lineas l ON l.id = r.linea_id
                 GROUP BY p.id, p.nombre, p.geom_ubicacion, punto.geom
-                ORDER BY p.geom_ubicacion <-> punto.geom, p.id
+                ORDER BY ST_Distance(p.geom_ubicacion::geography, punto.geom::geography), p.id
                 LIMIT :limite
                 """;
         return jdbc.query(sql,
                 new MapSqlParameterSource().addValue("lat", lat).addValue("lng", lng).addValue("limite", limite),
-                (rs, rowNum) -> new ParaderoCercanoResponse(
-                        rs.getInt("id"),
-                        rs.getString("nombre"),
-                        rs.getLong("distancia_m"),
-                        List.of((String[]) rs.getArray("rutas").getArray())));
+                (rs, rowNum) -> {
+                    java.sql.Array arr = rs.getArray("rutas");
+                    List<String> rutasList = (arr != null && arr.getArray() instanceof String[] strs)
+                            ? List.of(strs)
+                            : List.of();
+                    return new ParaderoCercanoResponse(
+                            rs.getInt("id"),
+                            rs.getString("nombre"),
+                            rs.getLong("distancia_m"),
+                            rutasList);
+                });
     }
 
     public List<RutaSugeridaResponse> buscarRutas(
@@ -209,7 +215,7 @@ public class ConsultaPasajeroRepository {
                 ),
                 subida AS (
                     SELECT * FROM subida_rankeada
-                    WHERE fila = 1 AND distancia_origen <= GREATEST(:radio, 5000)
+                    WHERE fila = 1 AND distancia_origen <= GREATEST(:radio, 1500)
                 ),
                 bajada_rankeada AS (
                     SELECT s.ruta_id, s.letra_identificador, s.sentido, s.tarifa_regular, s.color_ruta,
@@ -228,7 +234,7 @@ public class ConsultaPasajeroRepository {
                 elegidas AS (
                     SELECT *, distancia_destino AS caminata_destino
                     FROM bajada_rankeada
-                    WHERE fila_bajada = 1 AND distancia_destino <= GREATEST(:radio, 5000)
+                    WHERE fila_bajada = 1 AND distancia_destino <= GREATEST(:radio, 1500)
                 ),
                 calculadas AS (
                     SELECT ruta_id, letra_identificador, sentido, tarifa_regular, color_ruta,

@@ -69,6 +69,9 @@ public class SecurityConfig {
                                 "/api/v1/auth/pasajeros/registro",
                                 "/api/v1/auth/pasajeros/login").permitAll()
                         .requestMatchers("/api/v1/salud").permitAll()
+                        .requestMatchers("/api/v1/conductor/auth/login").permitAll()
+                        .requestMatchers("/api/v1/conductor/**")
+                                .hasAnyRole("CONDUCTOR", "ADMINISTRADOR", "DESPACHADOR")
                         .requestMatchers(
                                 "/api/v1/rutas/**",
                                 "/api/v1/paraderos/**",
@@ -76,7 +79,6 @@ public class SecurityConfig {
                                 "/api/v1/alertas",
                                 "/api/v1/alertas/**",
                                 "/api/v1/unidades/**",
-                                "/api/v1/conductor/**",
                                 "/api/v1/app/**",
                                 "/api/v1/telemetria/**",
                                 "/api/telemetria/**",

@@ -45,11 +45,24 @@ public class ApiKeyFilter extends OncePerRequestFilter {
             HttpServletResponse response,
             FilterChain filterChain) throws ServletException, IOException {
 
+        String path = request.getServletPath();
+        String method = request.getMethod();
         String provided = request.getHeader(HEADER_NAME);
-        byte[] expected = esRutaDeDjango(request.getServletPath()) ? djangoApiKeyBytes : apiKeyBytes;
 
-        if (provided == null
-                || !MessageDigest.isEqual(expected, provided.getBytes(StandardCharsets.UTF_8))) {
+        boolean valid;
+        if (esRutaSoloDjango(path, method)) {
+            valid = provided != null
+                    && MessageDigest.isEqual(djangoApiKeyBytes, provided.getBytes(StandardCharsets.UTF_8));
+        } else if (esRutaTelemetriaLectura(path, method)) {
+            valid = provided != null && (
+                    MessageDigest.isEqual(djangoApiKeyBytes, provided.getBytes(StandardCharsets.UTF_8))
+                            || MessageDigest.isEqual(apiKeyBytes, provided.getBytes(StandardCharsets.UTF_8)));
+        } else {
+            valid = provided != null
+                    && MessageDigest.isEqual(apiKeyBytes, provided.getBytes(StandardCharsets.UTF_8));
+        }
+
+        if (!valid) {
             response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
             response.setContentType(MediaType.APPLICATION_JSON_VALUE);
             response.setCharacterEncoding(StandardCharsets.UTF_8.name());
@@ -67,10 +80,27 @@ public class ApiKeyFilter extends OncePerRequestFilter {
                 || path.startsWith("/api/v1/unidades")
                 || path.startsWith("/api/v1/conductor")
                 || path.startsWith("/api/v1/app")
-                || esRutaDeDjango(path);
+                || path.startsWith("/api/telemetria")
+                || path.startsWith("/api/v1/telemetria")
+                || path.startsWith("/api/notificaciones")
+                || path.startsWith("/api/v1/integraciones/django");
     }
 
-    private boolean esRutaDeDjango(String path) {
-        return path.startsWith("/api/v1/integraciones/django");
+    private boolean esRutaTelemetriaLectura(String path, String method) {
+        return "GET".equalsIgnoreCase(method) && (
+                path.startsWith("/api/telemetria")
+                        || path.startsWith("/api/v1/telemetria")
+                        || path.startsWith("/api/notificaciones"));
+    }
+
+    private boolean esRutaSoloDjango(String path, String method) {
+        if (path.startsWith("/api/v1/integraciones/django")) {
+            return true;
+        }
+        // Escritura directa al microservicio de telemetría/notificaciones solo permitida con clave de servidor Django
+        return !"GET".equalsIgnoreCase(method) && (
+                path.startsWith("/api/telemetria")
+                        || path.startsWith("/api/v1/telemetria")
+                        || path.startsWith("/api/notificaciones"));
     }
 }

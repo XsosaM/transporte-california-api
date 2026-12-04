@@ -36,10 +36,11 @@ public class TelemetriaInteligenteService {
 
     private final Map<String, Deque<PulsoGps>> ventanaPorUnidad = new ConcurrentHashMap<>();
     private final Map<String, Instant> ultimaAlertaPorClave = new ConcurrentHashMap<>();
-    private final Map<String, Map<String, Object>> demandaPorParadero = new ConcurrentHashMap<>();
+    private volatile Map<String, Map<String, Object>> demandaPorParadero = new ConcurrentHashMap<>();
     private final Deque<Map<String, Object>> historialNotificaciones = new ConcurrentLinkedDeque<>();
     private final AtomicLong pulsosProcesadosTotal = new AtomicLong(0);
     private final AtomicLong anomaliasDetectadasTotal = new AtomicLong(0);
+    private volatile Instant circuitOpenUntil = Instant.EPOCH;
 
     public record PulsoGps(
             double lat,
@@ -62,8 +63,9 @@ public class TelemetriaInteligenteService {
 
     @SuppressWarnings("unchecked")
     public Map<String, Object> analizarPulsoGps(Map<String, Object> payload) {
-        // 1. Intentar delegar al microservicio externo (:8081) si está configurado, con Circuit Breaker de 450ms
-        if (!externalMsUrl.isEmpty()) {
+        // 1. Intentar delegar al microservicio externo (:8081) si está configurado, con Circuit Breaker real (cooldown 60s)
+        Instant ahoraCb = Instant.now();
+        if (!externalMsUrl.isEmpty() && ahoraCb.isAfter(circuitOpenUntil)) {
             try {
                 String jsonBody = objectMapper.writeValueAsString(payload);
                 HttpRequest req = HttpRequest.newBuilder()
@@ -76,8 +78,10 @@ public class TelemetriaInteligenteService {
                 if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
                     return objectMapper.readValue(resp.body(), Map.class);
                 }
+                circuitOpenUntil = ahoraCb.plusSeconds(60);
             } catch (Exception ignored) {
-                // Fallback inmediato al motor local (Circuit Breaker)
+                // Circuit Breaker OPEN por 60s para no bloquear el pool de conexiones
+                circuitOpenUntil = ahoraCb.plusSeconds(60);
             }
         }
 
@@ -110,7 +114,7 @@ public class TelemetriaInteligenteService {
             if (Duration.between(p.timestamp(), ahora).getSeconds() <= 120) {
                 sumaVel += p.velocidadKmh();
                 conteoVel++;
-                if (p.velocidadKmh() >= 0.4 && p.velocidadKmh() <= 5.5) {
+                if (p.velocidadKmh() <= 5.5) {
                     pulsosLentosConsecutivos++;
                 } else {
                     pulsosLentosConsecutivos = 0;
@@ -125,7 +129,7 @@ public class TelemetriaInteligenteService {
         int etaDinamicoMin = Math.max(1, (int) Math.ceil(distanciaParaderoM / Math.max(80.0, velAjustadaMMin)));
 
         String nivelTrafico;
-        if (velPromedioVentana > 0.3 && velPromedioVentana < 8.0) {
+        if (conteoVel >= 2 && velPromedioVentana < 8.0) {
             nivelTrafico = "TRAFICO_PESADO";
         } else if (velPromedioVentana < 18.0 || factorHorario > 1.15) {
             nivelTrafico = "MODERADO";
@@ -141,20 +145,24 @@ public class TelemetriaInteligenteService {
                     "Telemetría automática detectó circulación a %.0f km/h cerca de %s (%s).",
                     velocidadKmh, proximoParadero, sentido);
             alertaAutomatica = registrarAlertaAutomatica(rutaId, "safety", "high", "EXCESO_VELOCIDAD", titulo, desc, placa, conductor);
-        } else if (pulsosLentosConsecutivos >= 3 && puedeEmitirAlerta(unidadKey + ":TRAFICO", ahora)) {
+        }
+        if (pulsosLentosConsecutivos >= 4 && puedeEmitirAlerta(unidadKey + ":TRAFICO", ahora)) {
             anomaliasDetectadasTotal.incrementAndGet();
             String titulo = "Congestión vehicular detectada - Línea " + letra + " (" + sentido + ")";
             String desc = String.format(Locale.US,
                     "Tráfico lento sostenido (%.1f km/h) detectado automáticamente cerca de %s.",
                     velPromedioVentana, proximoParadero);
-            alertaAutomatica = registrarAlertaAutomatica(rutaId, "delay", "medium", "TRAFICO_PESADO", titulo, desc, placa, conductor);
-        } else if (distanciaParaderoM > 1600.0 && puedeEmitirAlerta(unidadKey + ":DESVIO", ahora)) {
+            Map<String, Object> a = registrarAlertaAutomatica(rutaId, "delay", "medium", "TRAFICO_PESADO", titulo, desc, placa, conductor);
+            if (alertaAutomatica == null) alertaAutomatica = a;
+        }
+        if (distanciaParaderoM > 1600.0 && puedeEmitirAlerta(unidadKey + ":DESVIO", ahora)) {
             anomaliasDetectadasTotal.incrementAndGet();
             String titulo = "Posible desvío de corredor - Línea " + letra + " (Unidad " + placa + ")";
             String desc = String.format(Locale.US,
                     "La unidad se encuentra a %.0f m del paradero oficial más cercano (%s).",
                     distanciaParaderoM, proximoParadero);
-            alertaAutomatica = registrarAlertaAutomatica(rutaId, "route", "medium", "DESVIO", titulo, desc, placa, conductor);
+            Map<String, Object> a = registrarAlertaAutomatica(rutaId, "route", "medium", "DESVIO", titulo, desc, placa, conductor);
+            if (alertaAutomatica == null) alertaAutomatica = a;
         }
 
         Map<String, Object> respuesta = new LinkedHashMap<>();
@@ -176,7 +184,7 @@ public class TelemetriaInteligenteService {
     }
 
     public Map<String, Object> analizarDemandaParaderos(List<Map<String, Object>> pasajeros) {
-        demandaPorParadero.clear();
+        Map<String, Map<String, Object>> nuevaDemanda = new ConcurrentHashMap<>();
         Map<String, Integer> conteoPorParadero = new LinkedHashMap<>();
         Map<String, String> lineaPorParadero = new LinkedHashMap<>();
 
@@ -205,13 +213,15 @@ public class TelemetriaInteligenteService {
             item.put("lineaPrincipal", lineaPorParadero.getOrDefault(nombre, "A"));
             item.put("nivelDemanda", nivel);
             hotspots.add(item);
-            demandaPorParadero.put(nombre, item);
+            nuevaDemanda.put(nombre, item);
 
             if (total > maxPasajeros) {
                 maxPasajeros = total;
                 paraderoMayor = nombre + " (" + total + " pas.)";
             }
         }
+
+        this.demandaPorParadero = nuevaDemanda;
 
         hotspots.sort((a, b) -> Integer.compare(
                 toInt(b.get("pasajerosEsperando"), 0),
@@ -227,8 +237,12 @@ public class TelemetriaInteligenteService {
 
     public Map<String, Object> obtenerResumenTelemetria() {
         Instant ahora = Instant.now();
-        ventanaPorUnidad.entrySet().removeIf(e ->
-                e.getValue().isEmpty() || Duration.between(e.getValue().peekLast().timestamp(), ahora).getSeconds() > 120);
+        ventanaPorUnidad.entrySet().removeIf(e -> {
+            PulsoGps ult = e.getValue().peekLast();
+            return ult == null || Duration.between(ult.timestamp(), ahora).getSeconds() > 120;
+        });
+        ultimaAlertaPorClave.entrySet().removeIf(e ->
+                Duration.between(e.getValue(), ahora).getSeconds() > 600);
 
         double sumaVel = 0.0;
         int unidadesActivas = 0;
@@ -293,12 +307,15 @@ public class TelemetriaInteligenteService {
     }
 
     private boolean puedeEmitirAlerta(String clave, Instant ahora) {
-        Instant previa = ultimaAlertaPorClave.get(clave);
-        if (previa != null && Duration.between(previa, ahora).getSeconds() < 180) {
-            return false;
-        }
-        ultimaAlertaPorClave.put(clave, ahora);
-        return true;
+        final boolean[] permitida = {false};
+        ultimaAlertaPorClave.compute(clave, (k, previa) -> {
+            if (previa != null && Duration.between(previa, ahora).getSeconds() < 180) {
+                return previa;
+            }
+            permitida[0] = true;
+            return ahora;
+        });
+        return permitida[0];
     }
 
     private Map<String, Object> registrarAlertaAutomatica(

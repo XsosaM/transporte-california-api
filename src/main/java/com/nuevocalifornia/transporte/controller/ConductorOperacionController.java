@@ -27,9 +27,11 @@ public class ConductorOperacionController {
     public List<TurnoConductorDto> getTurnosHoy(
             @RequestParam(required = false) String dni,
             Authentication authentication) {
-        String dniEfectivo = (dni != null && !dni.isBlank())
-                ? dni
-                : (authentication != null ? authentication.getName() : null);
+        boolean esConductor = authentication != null && authentication.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_CONDUCTOR".equals(a.getAuthority()));
+        String dniEfectivo = esConductor
+                ? authentication.getName()
+                : ((dni != null && !dni.isBlank()) ? dni : (authentication != null ? authentication.getName() : null));
         return service.obtenerTurnosHoy(dniEfectivo);
     }
 
@@ -53,6 +55,12 @@ public class ConductorOperacionController {
     @ResponseStatus(HttpStatus.CREATED)
     public AlertaRutaResponse reportarIncidencia(@RequestBody IncidenciaConductorRequest request) {
         return service.reportarIncidencia(request);
+    }
+
+    @PostMapping("/alertas/pasajero")
+    @ResponseStatus(HttpStatus.CREATED)
+    public AlertaRutaResponse reportarAlertaPasajero(@RequestBody IncidenciaConductorRequest request) {
+        return service.reportarAlertaPasajero(request);
     }
 
     @PostMapping("/conductor/incidencias/{id}/cerrar")

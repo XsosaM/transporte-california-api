@@ -32,9 +32,7 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String path = request.getServletPath();
-        if (path.startsWith("/api/v1/conductor/posiciones")
-                || path.startsWith("/api/v1/conductor/auth/")
-                || path.startsWith("/api/v1/unidades")
+        if (path.startsWith("/api/v1/conductor/auth/")
                 || path.startsWith("/api/v1/rutas")
                 || path.startsWith("/api/v1/paraderos")
                 || path.startsWith("/api/v1/alertas")
