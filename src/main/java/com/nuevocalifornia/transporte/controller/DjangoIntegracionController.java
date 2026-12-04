@@ -70,4 +70,9 @@ public class DjangoIntegracionController {
             @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.TIME) LocalTime horaSalida) {
         return service.eliminarTurno(fecha, driverDni, horaSalida);
     }
+
+    @PostMapping("/restablecer-operacion")
+    public Map<String, Object> restablecerOperacionHoy() {
+        return service.restablecerOperacionHoy();
+    }
 }

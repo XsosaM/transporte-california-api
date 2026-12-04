@@ -448,9 +448,31 @@ public class DjangoIntegracionService {
             conductorOperacionService.iniciarVuelta(turnoId);
         } else if (turnoId != null && "Completado".equals(estadoBd)) {
             conductorOperacionService.finalizarVuelta(turnoId);
+        } else if (turnoId != null && "Cancelado".equals(estadoBd)) {
+            conductorOperacionService.finalizarTurnoEnMemoria(turnoId);
         }
 
         return Map.of("turnoId", turnoId != null ? turnoId : 0, "estado", estadoBd);
+    }
+
+    @Transactional
+    public Map<String, Object> restablecerOperacionHoy() {
+        LocalDate hoy = LocalDate.now(java.time.ZoneId.of("America/Lima"));
+        int alertasEliminadas = jdbc.update(
+                "DELETE FROM alertas_ruta WHERE incidencia_django_id >= 900000",
+                new MapSqlParameterSource());
+        int turnosRestablecidos = jdbc.update("""
+                UPDATE programacion_turnos
+                SET estado = 'Programado',
+                    hora_salida_real = NULL,
+                    hora_llegada_real = NULL
+                WHERE fecha = :hoy
+                """, new MapSqlParameterSource("hoy", Date.valueOf(hoy)));
+        conductorOperacionService.limpiarPosicionesYTurnosFinalizados();
+        return Map.of(
+                "fecha", hoy.toString(),
+                "alertasAutomaticasEliminadas", alertasEliminadas,
+                "turnosRestablecidos", turnosRestablecidos);
     }
 
     private Integer resolverRutaId(Integer rutaId, String routeCode) {

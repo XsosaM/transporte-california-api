@@ -307,6 +307,17 @@ public class ConductorOperacionService {
         };
     }
 
+    public void finalizarTurnoEnMemoria(int turnoId) {
+        turnosFinalizados.add(turnoId);
+        posicionesEnVivo.remove(turnoId);
+    }
+
+    public void limpiarPosicionesYTurnosFinalizados() {
+        posicionesEnVivo.clear();
+        busesColaborativos.clear();
+        turnosFinalizados.clear();
+    }
+
     public void retirarPosicionPorUnidad(long unidadId) {
         posicionesEnVivo.entrySet().removeIf(entry -> {
             PosicionCache cache = entry.getValue();
@@ -652,27 +663,6 @@ public class ConductorOperacionService {
             if (telemetriaResp.get("etaDinamicoMin") instanceof Number nEta) {
                 etaEfectivo = Math.max(1, nEta.intValue());
             }
-            if (Boolean.TRUE.equals(telemetriaResp.get("alertaGenerada"))
-                    && telemetriaResp.get("alerta") instanceof Map<?, ?> alertaMap) {
-                OffsetDateTime ahoraAlerta = OffsetDateTime.now(LIMA);
-                String catAlerta = String.valueOf(alertaMap.get("categoria"));
-                String sevAlerta = String.valueOf(alertaMap.get("severidad"));
-                String titAlerta = String.valueOf(alertaMap.get("titulo"));
-                String descAlerta = String.valueOf(alertaMap.get("descripcion"));
-                String ubicAlerta = String.format(Locale.US, "Cerca de %s (%.5f, %.5f) · Unidad %s",
-                        proximo.nombre(), lat, lng, placa);
-                int idAlertaAuto = 900000 + (int) (Math.abs(System.nanoTime()) % 900000);
-                alertaRutaRepository.guardar(idAlertaAuto, new AlertaRutaRequest(
-                        (int) rutaId,
-                        catAlerta,
-                        sevAlerta,
-                        titAlerta.length() > 150 ? titAlerta.substring(0, 150) : titAlerta,
-                        descAlerta,
-                        ubicAlerta.length() > 200 ? ubicAlerta.substring(0, 200) : ubicAlerta,
-                        ahoraAlerta,
-                        ahoraAlerta.plusHours(2),
-                        true));
-            }
         } catch (Exception ignored) {
             // Nunca interrumpe la operación principal de GPS
         }
@@ -746,9 +736,11 @@ public class ConductorOperacionService {
         if (!posicionesEnVivo.isEmpty()) {
             List<Integer> idsEnMemoria = new ArrayList<>(posicionesEnVivo.keySet());
             List<Integer> idsActivosBd = jdbc.queryForList("""
-                    SELECT id FROM programacion_turnos
-                    WHERE id IN (:ids)
-                      AND estado IN ('En curso', 'Incidencia')
+                    SELECT pt.id FROM programacion_turnos pt
+                    JOIN unidades u ON u.id = pt.unidad_id
+                    WHERE pt.id IN (:ids)
+                      AND pt.estado IN ('En curso', 'Incidencia')
+                      AND u.estado = 'Activo'
                     """, new MapSqlParameterSource("ids", idsEnMemoria), Integer.class);
             java.util.Set<Integer> activosSet = new java.util.HashSet<>(idsActivosBd);
 
