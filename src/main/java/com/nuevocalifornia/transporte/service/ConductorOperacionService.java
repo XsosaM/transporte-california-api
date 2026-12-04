@@ -894,7 +894,8 @@ public class ConductorOperacionService {
         String letra = StringUtils.hasText(req.letra()) ? req.letra().trim().toUpperCase(Locale.ROOT) : (rutaId == 2 || rutaId == 4 ? "C" : "A");
         String sentido = (rutaId == 3 || rutaId == 4) ? "VUELTA" : "IDA";
         String key = StringUtils.hasText(req.pasajeroKey()) ? req.pasajeroKey().trim() : "app-pasajero-1";
-        String nombre = StringUtils.hasText(req.nombre()) ? req.nombre().trim() : "Pasajero en ruta";
+        // Privacidad estricta: nunca almacenar ni exponer nombres personales de pasajeros
+        String nombre = "Pasajero esperando";
         int cantidad = (req.cantidadPersonas() != null && req.cantidadPersonas() > 0) ? req.cantidadPersonas() : 1;
 
         String paradero = req.paraderoCercano();
@@ -947,7 +948,7 @@ public class ConductorOperacionService {
                 resultado.add(new PasajeroEsperandoDto(
                         dto.id(),
                         dto.pasajeroKey(),
-                        dto.nombre(),
+                        "Pasajero esperando",
                         dto.rutaId(),
                         dto.letra(),
                         dto.sentido(),
