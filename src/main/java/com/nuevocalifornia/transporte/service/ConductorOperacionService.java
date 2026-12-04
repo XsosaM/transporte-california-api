@@ -73,40 +73,73 @@ public class ConductorOperacionService {
 
     @Transactional
     public AuthConductorResponse loginConductor(LoginConductorRequest request) {
-        String dni = request.dni() == null ? "" : request.dni().trim();
-        String password = request.password() == null ? "" : request.password();
-        if (!dni.matches("^[0-9]{8}$")) {
-            throw new IllegalArgumentException("El DNI debe tener 8 dígitos");
+        String identificador = request != null ? request.identificador() : "";
+        String password = (request != null && request.password() != null) ? request.password() : "";
+        if (identificador.length() < 3 || password.isBlank()) {
+            throw new IllegalArgumentException("Ingresa tu correo o usuario asignado y tu contraseña");
         }
 
-        List<Map<String, Object>> personalRows = jdbc.queryForList("""
-                SELECT id, dni, nombres, apellidos, rol, numero_licencia,
-                       licencia_categoria, licencia_vencimiento, telefono, estado
-                FROM personal
-                WHERE dni = :dni AND rol = 'Conductor'
-                """, new MapSqlParameterSource("dni", dni));
+        Map<String, Object> personal = null;
+        Map<String, Object> user = null;
+        String usernameFinal = identificador;
 
-        if (personalRows.isEmpty()) {
+        // 1) Buscar por correo o usuario asignado por la empresa en usuarios_conductores
+        List<Map<String, Object>> userByUsername = jdbc.queryForList("""
+                SELECT uc.id AS uc_id, uc.personal_id, uc.username, uc.password_hash, uc.activo,
+                       p.dni, p.nombres, p.apellidos, p.rol, p.numero_licencia,
+                       p.licencia_categoria, p.licencia_vencimiento, p.telefono, p.estado
+                FROM usuarios_conductores uc
+                JOIN personal p ON p.id = uc.personal_id
+                WHERE lower(uc.username) = lower(:identificador)
+                  AND p.rol = 'Conductor'
+                LIMIT 1
+                """, new MapSqlParameterSource("identificador", identificador));
+
+        if (!userByUsername.isEmpty()) {
+            Map<String, Object> row = userByUsername.getFirst();
+            user = row;
+            personal = row;
+            usernameFinal = String.valueOf(row.get("username"));
+        } else if (identificador.matches("^[0-9]{8}$")) {
+            // 2) Compatibilidad con inicio por DNI si el conductor existe en personal
+            List<Map<String, Object>> personalRows = jdbc.queryForList("""
+                    SELECT id AS personal_id, dni, nombres, apellidos, rol, numero_licencia,
+                           licencia_categoria, licencia_vencimiento, telefono, estado
+                    FROM personal
+                    WHERE dni = :dni AND rol = 'Conductor'
+                    LIMIT 1
+                    """, new MapSqlParameterSource("dni", identificador));
+            if (!personalRows.isEmpty()) {
+                personal = personalRows.getFirst();
+                Integer pid = ((Number) personal.get("personal_id")).intValue();
+                List<Map<String, Object>> userRows = jdbc.queryForList("""
+                        SELECT id AS uc_id, username, password_hash, activo
+                        FROM usuarios_conductores
+                        WHERE personal_id = :personalId OR lower(username) = lower(:dni)
+                        LIMIT 1
+                        """, new MapSqlParameterSource()
+                        .addValue("personalId", pid)
+                        .addValue("dni", identificador));
+                if (!userRows.isEmpty()) {
+                    user = userRows.getFirst();
+                    usernameFinal = String.valueOf(user.get("username"));
+                }
+            }
+        }
+
+        if (personal == null) {
             throw new AutenticacionService.CredencialesInvalidasException();
         }
 
-        Map<String, Object> personal = personalRows.getFirst();
-        Integer personalId = ((Number) personal.get("id")).intValue();
+        Integer personalId = ((Number) personal.get("personal_id")).intValue();
+        String dni = String.valueOf(personal.get("dni"));
         String estado = String.valueOf(personal.get("estado"));
         if ("Baja".equalsIgnoreCase(estado) || "Suspendido".equalsIgnoreCase(estado)) {
             throw new UsuarioInactivoException();
         }
 
-        List<Map<String, Object>> userRows = jdbc.queryForList("""
-                SELECT id, password_hash, activo
-                FROM usuarios_conductores
-                WHERE personal_id = :personalId OR username = :dni
-                """, new MapSqlParameterSource()
-                .addValue("personalId", personalId)
-                .addValue("dni", dni));
-
-        if (userRows.isEmpty()) {
-            // Auto-provision inicial solo si la clave coincide exactamente con el DNI del conductor registrado
+        if (user == null) {
+            // Auto-provisión inicial solo si la clave coincide exactamente con el DNI registrado
             if (!password.equals(dni)) {
                 throw new AutenticacionService.CredencialesInvalidasException();
             }
@@ -118,8 +151,8 @@ public class ConductorOperacionService {
                     .addValue("personalId", personalId)
                     .addValue("username", dni)
                     .addValue("hash", hash));
+            usernameFinal = dni;
         } else {
-            Map<String, Object> user = userRows.getFirst();
             boolean activo = Boolean.TRUE.equals(user.get("activo"));
             String hash = String.valueOf(user.get("password_hash"));
             if (!activo) {
@@ -146,7 +179,7 @@ public class ConductorOperacionService {
                         personalId.longValue(),
                         "CONDUCTOR",
                         (nombres + " " + apellidos).trim(),
-                        null,
+                        usernameFinal,
                         telefono,
                         null,
                         "PASSWORD",

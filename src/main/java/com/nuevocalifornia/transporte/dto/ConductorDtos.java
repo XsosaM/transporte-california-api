@@ -8,8 +8,16 @@ public final class ConductorDtos {
     }
 
     public record LoginConductorRequest(
+            String usuario,
             String dni,
             String password) {
+
+        public String identificador() {
+            if (usuario != null && !usuario.isBlank()) {
+                return usuario.trim();
+            }
+            return dni != null ? dni.trim() : "";
+        }
     }
 
     public record UsuarioAppDto(

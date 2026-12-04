@@ -46,7 +46,9 @@ public class DjangoIntegracionService {
             String phone,
             String licenseNumber,
             LocalDate licenseExpiry,
-            String status) {
+            String status,
+            String appUsername,
+            String appPassword) {
     }
 
     public record TurnoSyncRequest(
@@ -92,11 +94,13 @@ public class DjangoIntegracionService {
                 """, new MapSqlParameterSource());
 
         List<Map<String, Object>> conductores = jdbc.queryForList("""
-                SELECT id, dni, nombres, apellidos, numero_licencia,
-                       licencia_categoria, licencia_vencimiento, telefono, estado
-                FROM personal
-                WHERE rol = 'Conductor'
-                ORDER BY id
+                SELECT p.id, p.dni, p.nombres, p.apellidos, p.numero_licencia,
+                       p.licencia_categoria, p.licencia_vencimiento, p.telefono, p.estado,
+                       uc.username AS app_username
+                FROM personal p
+                LEFT JOIN usuarios_conductores uc ON uc.personal_id = p.id
+                WHERE p.rol = 'Conductor'
+                ORDER BY p.id
                 """, new MapSqlParameterSource());
 
         List<Map<String, Object>> turnos = jdbc.queryForList("""
@@ -268,23 +272,76 @@ public class DjangoIntegracionService {
                     """, params, Integer.class);
         }
 
+        String usernameAsignado = StringUtils.hasText(req.appUsername())
+                ? req.appUsername().trim().toLowerCase(Locale.ROOT)
+                : dni;
+        if (usernameAsignado.length() > 120) {
+            usernameAsignado = usernameAsignado.substring(0, 120);
+        }
+        String passwordAsignado = StringUtils.hasText(req.appPassword())
+                ? req.appPassword()
+                : null;
+        boolean cuentaActiva = "Activo".equalsIgnoreCase(estadoBd);
+
         if (personalId != null) {
-            Integer cuentaCount = jdbc.queryForObject(
-                    "SELECT count(*) FROM usuarios_conductores WHERE personal_id = :pid OR username = :dni",
-                    new MapSqlParameterSource().addValue("pid", personalId).addValue("dni", dni),
+            try {
+                jdbc.getJdbcOperations().execute(
+                        "ALTER TABLE usuarios_conductores ALTER COLUMN username TYPE VARCHAR(120)");
+            } catch (Exception ignored) {
+                // La columna ya soporta 120 caracteres o no requiere alteración
+            }
+
+            List<Integer> cuentas = jdbc.queryForList(
+                    "SELECT id FROM usuarios_conductores WHERE personal_id = :pid LIMIT 1",
+                    new MapSqlParameterSource("pid", personalId),
                     Integer.class);
-            if (cuentaCount == null || cuentaCount == 0) {
+            if (cuentas.isEmpty()) {
+                String claveInicial = passwordAsignado != null ? passwordAsignado : dni;
                 jdbc.update("""
                         INSERT INTO usuarios_conductores (personal_id, username, password_hash, activo, creado_en, actualizado_en)
-                        VALUES (:pid, :dni, :hash, true, now(), now())
+                        VALUES (:pid, :username, :hash, :activo, now(), now())
                         """, new MapSqlParameterSource()
                         .addValue("pid", personalId)
-                        .addValue("dni", dni)
-                        .addValue("hash", passwordEncoder.encode(dni)));
+                        .addValue("username", usernameAsignado)
+                        .addValue("hash", passwordEncoder.encode(claveInicial))
+                        .addValue("activo", cuentaActiva));
+            } else {
+                Integer ucId = cuentas.getFirst();
+                if (passwordAsignado != null) {
+                    jdbc.update("""
+                            UPDATE usuarios_conductores
+                            SET username = CASE WHEN :hasCustomUser THEN :username ELSE username END,
+                                password_hash = :hash,
+                                activo = :activo,
+                                actualizado_en = now()
+                            WHERE id = :ucId
+                            """, new MapSqlParameterSource()
+                            .addValue("ucId", ucId)
+                            .addValue("hasCustomUser", StringUtils.hasText(req.appUsername()))
+                            .addValue("username", usernameAsignado)
+                            .addValue("hash", passwordEncoder.encode(passwordAsignado))
+                            .addValue("activo", cuentaActiva));
+                } else {
+                    jdbc.update("""
+                            UPDATE usuarios_conductores
+                            SET username = CASE WHEN :hasCustomUser THEN :username ELSE username END,
+                                activo = :activo,
+                                actualizado_en = now()
+                            WHERE id = :ucId
+                            """, new MapSqlParameterSource()
+                            .addValue("ucId", ucId)
+                            .addValue("hasCustomUser", StringUtils.hasText(req.appUsername()))
+                            .addValue("username", usernameAsignado)
+                            .addValue("activo", cuentaActiva));
+                }
             }
         }
 
-        return Map.of("id", personalId != null ? personalId : 0, "dni", dni, "estado", estadoBd);
+        return Map.of(
+                "id", personalId != null ? personalId : 0,
+                "dni", dni,
+                "appUsername", usernameAsignado,
+                "estado", estadoBd);
     }
 
     @Transactional
