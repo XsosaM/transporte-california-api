@@ -3,3 +3,7 @@ springdoc:
     enabled: false
   swagger-ui:
     enabled: false
+
+app:
+  telemetria:
+    ms-url: ${TELEMETRIA_MS_URL:}
